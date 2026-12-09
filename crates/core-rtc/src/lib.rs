@@ -8,6 +8,8 @@
 
 pub mod host;
 pub mod signaling;
+pub mod viewer;
 
 pub use host::{HostCmd, HostEvent, RtcHost};
 pub use signaling::{ServerMsg, SignalClient, SignalEvent, ViewerInfo};
+pub use viewer::{RtcViewer, ViewerCmd, ViewerEvent};

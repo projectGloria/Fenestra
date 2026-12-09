@@ -10,18 +10,24 @@
 //! * [`audio_norm`] – ITU channel downmix + 48 kHz resampler + 20 ms framing.
 //! * [`opus`]       – Opus audio encoder (48 kHz stereo, FEC on, DTX off).
 //! * [`audio`]      – WASAPI process-tree / system loopback -> Opus pipeline.
+//! * [`decoder`]    – WMF D3D11 H.264 decoder (NV12 output).
+//! * [`playback`]   – Opus decoder -> WASAPI audio render.
 
 pub mod audio;
 pub mod audio_norm;
+pub mod decoder;
 pub mod encoder;
 pub mod h264;
 pub mod keyframe;
 pub mod opus;
 pub mod pipeline;
+pub mod playback;
 pub mod profile;
 pub mod rate;
 pub mod verify;
 
 pub use audio::{AudioEvent, AudioMode, AudioPipeline};
+pub use decoder::{DecodedFrame, H264Decoder};
 pub use pipeline::{EncodedAu, PipelineConfig, PipelineEvent, PipelineStats, VideoPipeline};
+pub use playback::AudioPlayback;
 pub use profile::{Preset, Profile};

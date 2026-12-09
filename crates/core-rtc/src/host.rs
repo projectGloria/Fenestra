@@ -131,7 +131,7 @@ impl Drop for RtcHost {
 }
 
 /// IPv4 address of the interface that holds the default route (no packet is sent).
-pub fn primary_ipv4() -> Option<Ipv4Addr> {
+pub(crate) fn primary_ipv4() -> Option<Ipv4Addr> {
     let s = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
     s.connect((Ipv4Addr::new(8, 8, 8, 8), 80)).ok()?;
     match s.local_addr().ok()?.ip() {
@@ -613,7 +613,7 @@ fn peer_event(p: &mut Peer, e: Event, out: &mut Vec<HostEvent>) {
     }
 }
 
-fn parse_stun_response(b: &[u8], tid: &[u8; 12]) -> Option<SocketAddr> {
+pub(crate) fn parse_stun_response(b: &[u8], tid: &[u8; 12]) -> Option<SocketAddr> {
     if b.len() < 20 || b[0] != 0x01 || b[1] != 0x01 || b[4..8] != [0x21, 0x12, 0xa4, 0x42] || &b[8..20] != tid {
         return None;
     }

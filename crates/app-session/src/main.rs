@@ -8,6 +8,7 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod engine;
+mod render;
 mod target;
 mod ui;
 

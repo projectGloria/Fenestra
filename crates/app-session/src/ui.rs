@@ -27,6 +27,7 @@ pub enum UiCmd {
     Pick(Target),
     Kick(String),
     ToggleAudioMode,
+    ToggleMute,
 }
 
 #[derive(Default)]
@@ -35,6 +36,8 @@ pub struct View {
     pub status: String,
     pub detail: String,
     pub audio_label: String,
+    pub muted: bool,
+    pub live_video: bool,
     pub room: Option<String>,
     pub share_url: Option<String>,
     pub viewers: Vec<String>,
@@ -54,6 +57,7 @@ enum Hit {
     Stop,
     Copy,
     ToggleAudio,
+    ToggleMute,
     Kick(String),
     Pick(usize),
 }
@@ -65,6 +69,7 @@ const PICK_ROWS: usize = 12;
 
 static VIEW: Mutex<Option<View>> = Mutex::new(None);
 static HWND_UI: AtomicIsize = AtomicIsize::new(0);
+static HWND_VIDEO: AtomicIsize = AtomicIsize::new(0);
 type Sink = Box<dyn Fn(UiCmd) + Send + Sync>;
 static TX: OnceLock<Sink> = OnceLock::new();
 static QUIT: AtomicBool = AtomicBool::new(false);
@@ -74,6 +79,22 @@ fn hwnd() -> Option<HWND> {
         0 => None,
         h => Some(HWND(h as *mut _)),
     }
+}
+
+pub fn video_hwnd() -> Option<HWND> {
+    match HWND_VIDEO.load(Ordering::Acquire) {
+        0 => None,
+        h => Some(HWND(h as *mut _)),
+    }
+}
+
+pub fn video_size() -> (u32, u32) {
+    let Some(vh) = video_hwnd() else { return (1280, 720) };
+    let mut rc = RECT::default();
+    unsafe {
+        let _ = GetClientRect(vh, &mut rc);
+    }
+    ((rc.right - rc.left).max(2) as u32, (rc.bottom - rc.top).max(2) as u32)
 }
 
 /// Mutate the view from any thread and schedule a repaint.
@@ -126,15 +147,21 @@ pub fn run(mode: Mode, sink: impl Fn(UiCmd) + Send + Sync + 'static) {
         };
         RegisterClassExW(&wc);
         let title = wide(if mode == Mode::Share { "Fenestra \u{2014} Sharing" } else { "Fenestra \u{2014} Watching" });
+        let style = if mode == Mode::Watch {
+            WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_SYSMENU
+        } else {
+            WS_POPUP | WS_MINIMIZEBOX | WS_SYSMENU
+        };
+        let (init_w, init_h) = if mode == Mode::Watch { (1080, 640) } else { (440, 300) };
         let Ok(h) = CreateWindowExW(
             WS_EX_APPWINDOW,
             w!("FenestraSession"),
             PCWSTR(title.as_ptr()),
-            WS_POPUP | WS_MINIMIZEBOX | WS_SYSMENU,
+            style,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            440,
-            300,
+            init_w,
+            init_h,
             None,
             None,
             Some(hinst),
@@ -143,6 +170,24 @@ pub fn run(mode: Mode, sink: impl Fn(UiCmd) + Send + Sync + 'static) {
             return;
         };
         HWND_UI.store(h.0 as isize, Ordering::Release);
+        if mode == Mode::Watch {
+            if let Ok(vh) = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!(""),
+                WS_CHILD,
+                0,
+                CAPTION,
+                init_w,
+                init_h - CAPTION,
+                Some(h),
+                None,
+                Some(hinst),
+                None,
+            ) {
+                HWND_VIDEO.store(vh.0 as isize, Ordering::Release);
+            }
+        }
         if QUIT.load(Ordering::Acquire) {
             let _ = DestroyWindow(h);
         }
@@ -264,7 +309,13 @@ unsafe fn paint(h: HWND) {
         Some(Mode::Watch) => "Fenestra \u{2014} Watching",
         _ => "Fenestra \u{2014} Sharing",
     };
-    p.text(title, rect(16, 0, wl - 120, CAPTION, s), p.bold, 0x1a1a1a, DT_SINGLELINE | DT_VCENTER);
+    p.text(title, rect(16, 0, wl - 200, CAPTION, s), p.bold, 0x1a1a1a, DT_SINGLELINE | DT_VCENTER);
+    if v.mode == Some(Mode::Watch) {
+        let mr = rect(wl - 180, 4, 80, CAPTION - 8, s);
+        let idx = hits.len();
+        p.button(if v.muted { "Unmute" } else { "Mute" }, mr, v.hover == Some(idx), false);
+        hits.push((mr, Hit::ToggleMute));
+    }
     let close = rect(wl - 46, 0, 46, CAPTION, s);
     let min = rect(wl - 92, 0, 46, CAPTION, s);
     hits.push((min, Hit::Minimize));
@@ -424,6 +475,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             match hit_at(x, y).map(|(_, h)| h) {
                 Some(Hit::Close) | Some(Hit::Stop) => send(UiCmd::Stop),
                 Some(Hit::ToggleAudio) => send(UiCmd::ToggleAudioMode),
+                Some(Hit::ToggleMute) => send(UiCmd::ToggleMute),
                 Some(Hit::Minimize) => {
                     let _ = ShowWindow(h, SW_MINIMIZE);
                 }
@@ -447,7 +499,25 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             LRESULT(0)
         }
         WM_APP_REFRESH => {
+            if let Some(vh) = video_hwnd() {
+                let live = VIEW.lock().unwrap().as_ref().is_some_and(|v| v.live_video);
+                let mut rc = RECT::default();
+                let _ = GetClientRect(h, &mut rc);
+                let top = (CAPTION as f32 * scale(h)) as i32;
+                let _ = SetWindowPos(vh, None, 1, top, (rc.right - 2).max(2), (rc.bottom - top - 1).max(2), SWP_NOZORDER | SWP_NOACTIVATE);
+                let _ = ShowWindow(vh, if live { SW_SHOW } else { SW_HIDE });
+            }
             relayout(h, false);
+            LRESULT(0)
+        }
+        WM_SIZE => {
+            if let Some(vh) = video_hwnd() {
+                let mut rc = RECT::default();
+                let _ = GetClientRect(h, &mut rc);
+                let top = (CAPTION as f32 * scale(h)) as i32;
+                let _ = SetWindowPos(vh, None, 1, top, (rc.right - 2).max(2), (rc.bottom - top - 1).max(2), SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            let _ = InvalidateRect(Some(h), None, false);
             LRESULT(0)
         }
         WM_APP_QUIT => {

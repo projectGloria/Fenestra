@@ -9,12 +9,16 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use core_media::{AudioEvent, AudioMode, AudioPipeline, PipelineConfig, PipelineEvent, Preset, VideoPipeline};
+use core_capture::{gpu, Gpu};
+use core_media::{AudioEvent, AudioMode, AudioPipeline, AudioPlayback, H264Decoder, PipelineConfig, PipelineEvent, Preset, VideoPipeline};
 use core_rtc::signaling::close;
-use core_rtc::{HostCmd, HostEvent, RtcHost, ServerMsg, SignalClient, SignalEvent};
+use core_rtc::{HostCmd, HostEvent, RtcHost, RtcViewer, ServerMsg, SignalClient, SignalEvent, ViewerCmd, ViewerEvent};
 use fenestra_ipc::{self as ipc, EndReason, Mode, PresetId, Start, Target, ToChild, ToLauncher};
 use serde_json::json;
+use windows::Win32::Media::MediaFoundation::{MFShutdown, MFStartup, MFSTARTUP_LITE, MF_VERSION};
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 
+use crate::render::VideoRenderer;
 use crate::target;
 use crate::ui::{self, UiCmd};
 
@@ -25,6 +29,7 @@ pub enum Ev {
     Pipe(PipelineEvent),
     Audio(AudioEvent),
     Rtc(HostEvent),
+    Viewer(ViewerEvent),
 }
 
 impl Ev {
@@ -36,6 +41,7 @@ impl Ev {
             Ev::Pipe(_) => "pipeline",
             Ev::Audio(_) => "audio",
             Ev::Rtc(_) => "rtc",
+            Ev::Viewer(_) => "viewer",
         }
     }
 }
@@ -62,6 +68,13 @@ pub struct Engine {
     viewers: Vec<String>,
     /// Share: str0m peers, one per viewer.
     rtc: Option<RtcHost>,
+    /// Watch: str0m viewer + decoder + audio playback.
+    viewer_rtc: Option<RtcViewer>,
+    host_id: Option<String>,
+    playback: Option<AudioPlayback>,
+    decode_tx: Option<Sender<(Vec<u8>, i64)>>,
+    decode_thread: Option<std::thread::JoinHandle<()>>,
+    watch_audio: Arc<std::sync::atomic::AtomicU64>,
     /// Viewers that have a peer, by peer_id -> joined_at (a changed joined_at = rejoin).
     peers: HashMap<String, u64>,
     notes: HashMap<String, String>,
@@ -107,6 +120,12 @@ impl Engine {
             audio_mode: None,
             viewers: Vec::new(),
             rtc: None,
+            viewer_rtc: None,
+            host_id: None,
+            playback: None,
+            decode_tx: None,
+            decode_thread: None,
+            watch_audio: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             peers: HashMap::new(),
             notes: HashMap::new(),
             source_label: String::new(),
@@ -126,8 +145,18 @@ impl Engine {
         if let Some(a) = self.audio.take() {
             a.stop();
         }
+        drop(self.decode_tx.take());
+        if let Some(t) = self.decode_thread.take() {
+            let _ = t.join();
+        }
+        if let Some(pb) = self.playback.take() {
+            pb.stop();
+        }
         if let Some(r) = self.rtc.take() {
             r.stop();
+        }
+        if let Some(v) = self.viewer_rtc.take() {
+            v.stop();
         }
         if let Some(s) = self.sig.take() {
             s.close();
@@ -160,6 +189,27 @@ impl Engine {
                 }
             }
         } else {
+            let tx = self.tx.clone();
+            match RtcViewer::start(move |e| {
+                let _ = tx.send(Ev::Viewer(e));
+            }) {
+                Ok(v) => self.viewer_rtc = Some(v),
+                Err(e) => return (EndReason::Error, format!("WebRTC viewer: {e}")),
+            }
+            match AudioPlayback::start() {
+                Ok(pb) => self.playback = Some(pb),
+                Err(e) => eprintln!("session: audio playback disabled ({e})"),
+            }
+            let (dtx, drx) = std::sync::mpsc::channel::<(Vec<u8>, i64)>();
+            let etx = self.tx.clone();
+            let wa = self.watch_audio.clone();
+            let headless = std::env::var("FENESTRA_HEADLESS_VIEWER").is_ok();
+            let dth = std::thread::Builder::new()
+                .name("fenestra-decode".into())
+                .spawn(move || run_decoder(drx, etx, wa, headless))
+                .ok();
+            self.decode_tx = Some(dtx);
+            self.decode_thread = dth;
             ui::update(|v| v.status = "Connecting\u{2026}".into());
         }
         loop {
@@ -302,7 +352,7 @@ impl Engine {
                 self.backoff = Duration::from_secs(1);
                 ui::update(|v| {
                     v.status = format!("Joined room {room_code}");
-                    v.detail = "Waiting for the host's stream. (Native playback arrives with the native viewer, Phase 5.)".into();
+                    v.detail = "Waiting for the host's stream\u{2026}".into();
                 });
             }
             ServerMsg::Answer { from, sdp } if self.cfg.mode == Mode::Share => self.rtc_cmd(HostCmd::Answer { peer: from, sdp }),
@@ -311,10 +361,20 @@ impl Engine {
                     self.rtc_cmd(HostCmd::RemoteIce { peer: from, candidate: c.to_string() });
                 }
             }
-            ServerMsg::Offer { from, .. } | ServerMsg::Answer { from, .. } | ServerMsg::Renegotiate { from, .. } | ServerMsg::Ice { from, .. } => {
-                // Watch: the native viewer (decode + render) is Phase 5.
-                eprintln!("session: signaling from {from} ignored (native viewer is Phase 5)");
+            ServerMsg::Offer { from, sdp } | ServerMsg::Renegotiate { from, sdp } if self.cfg.mode == Mode::Watch => {
+                self.host_id = Some(from);
+                if let Some(v) = &self.viewer_rtc {
+                    v.send(ViewerCmd::Offer { sdp });
+                }
             }
+            ServerMsg::Ice { candidate, .. } if self.cfg.mode == Mode::Watch => {
+                if let Some(c) = candidate.get("candidate").and_then(|c| c.as_str()).filter(|c| !c.is_empty()) {
+                    if let Some(v) = &self.viewer_rtc {
+                        v.send(ViewerCmd::RemoteIce { candidate: c.to_string() });
+                    }
+                }
+            }
+            ServerMsg::Offer { .. } | ServerMsg::Answer { .. } | ServerMsg::Renegotiate { .. } | ServerMsg::Ice { .. } => {}
             ServerMsg::PeerLeft { peer_id } => {
                 self.viewers.retain(|p| p != &peer_id);
                 self.drop_peer(&peer_id);
@@ -533,6 +593,14 @@ impl Engine {
                 }
                 None
             }
+            Ev::Ui(UiCmd::ToggleMute) => {
+                if let Some(pb) = &self.playback {
+                    let next = !pb.is_muted();
+                    pb.set_muted(next);
+                    ui::update(|v| v.muted = next);
+                }
+                None
+            }
             Ev::Ipc(Some(ToChild::Kick { peer_id })) | Ev::Ui(UiCmd::Kick(peer_id)) => {
                 let peer = peer_id;
                 // `kicked` goes over the control DataChannel first; the signaling
@@ -558,6 +626,134 @@ impl Engine {
                 None
             }
             Ev::Rtc(e) => self.on_rtc(e),
+            Ev::Viewer(e) => self.on_viewer(e),
         }
+    }
+
+    fn on_viewer(&mut self, e: ViewerEvent) -> Option<End> {
+        match e {
+            ViewerEvent::Answer { sdp } => {
+                if let Some(host) = &self.host_id {
+                    self.send(json!({"type": "answer", "target": host, "sdp": sdp}));
+                }
+            }
+            ViewerEvent::Connected => {
+                eprintln!("session: viewer connected");
+                ui::update(|v| {
+                    v.status = "Live".into();
+                    v.live_video = true;
+                });
+            }
+            ViewerEvent::Video { data, pts_90k, contiguous } => {
+                if !contiguous {
+                    if let Some(v) = &self.viewer_rtc {
+                        v.send(ViewerCmd::RequestKeyframe);
+                    }
+                }
+                if let Some(dtx) = &self.decode_tx {
+                    let pts_100ns = (pts_90k as i64) * 1000 / 9;
+                    let _ = dtx.send((data, pts_100ns));
+                }
+            }
+            ViewerEvent::Audio { data, .. } => {
+                self.watch_audio.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if let Some(pb) = &self.playback {
+                    pb.push(data);
+                }
+            }
+            ViewerEvent::Control { json } => {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&json) {
+                    match v.get("type").and_then(|t| t.as_str()) {
+                        Some("kicked") => {
+                            let reason = v.get("reason").and_then(|r| r.as_str()).unwrap_or("Removed by the host").to_string();
+                            return Some((EndReason::Kicked, reason));
+                        }
+                        Some("paused") | Some("minimized") => {
+                            ui::update(|view| {
+                                view.live_video = false;
+                                view.status = "Host paused".into();
+                            });
+                        }
+                        Some("resumed") => {
+                            ui::update(|view| {
+                                view.live_video = true;
+                                view.status = "Live".into();
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            ViewerEvent::Ice { state } => eprintln!("session: viewer ICE {state}"),
+            ViewerEvent::Closed { reason } => return Some((EndReason::Error, format!("viewer closed: {reason}"))),
+            ViewerEvent::Info(m) => eprintln!("session: {m}"),
+        }
+        None
+    }
+}
+
+fn run_decoder(
+    rx: Receiver<(Vec<u8>, i64)>,
+    tx: Sender<Ev>,
+    audio_count: Arc<std::sync::atomic::AtomicU64>,
+    headless: bool,
+) {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let _ = MFStartup(MF_VERSION, MFSTARTUP_LITE);
+    }
+    let Ok(adapters) = gpu::adapters() else { return };
+    let Some(adapter) = adapters.into_iter().next() else { return };
+    let Ok(gpu) = Gpu::new(&adapter) else { return };
+    let mut dec = match H264Decoder::new(&gpu) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("session: decoder init failed: {e}");
+            return;
+        }
+    };
+    let mut renderer = if !headless {
+        ui::video_hwnd().and_then(|vh| {
+            let (w, h) = ui::video_size();
+            VideoRenderer::new(&gpu, vh, w, h).ok()
+        })
+    } else {
+        None
+    };
+
+    let mut frames_total = 0u64;
+    let mut last_log = Instant::now();
+    let mut last_res = (0u32, 0u32);
+    while let Ok((au, pts)) = rx.recv() {
+        match dec.decode(&au, pts) {
+            Ok(frames) => {
+                for f in frames {
+                    frames_total += 1;
+                    last_res = (f.width, f.height);
+                    if let Some(r) = &mut renderer {
+                        let (ww, wh) = ui::video_size();
+                        if let Err(e) = r.present(&f, ww, wh) {
+                            eprintln!("session: present warning: {e}");
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("session: decode error (requesting keyframe): {e}");
+                let _ = tx.send(Ev::Viewer(ViewerEvent::Info("decode error".into())));
+            }
+        }
+        if last_log.elapsed() >= Duration::from_secs(1) {
+            let ac = audio_count.load(std::sync::atomic::Ordering::Relaxed);
+            eprintln!("session: viewer frames={frames_total} audio={ac} res={}x{}", last_res.0, last_res.1);
+            last_log = Instant::now();
+        }
+    }
+    drop(renderer);
+    drop(dec);
+    drop(gpu);
+    unsafe {
+        let _ = MFShutdown();
+        CoUninitialize();
     }
 }
