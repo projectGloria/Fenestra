@@ -34,6 +34,8 @@ Every message has `"type"`, in kebab-case.
 |---|---|---|
 | `start` | `v` (=1), `mode` (`share`\|`watch`), `signaling_url`, `viewer_url`, `peer_id`, `preset` (`lan`\|`wan`), `room_code?`, `host_token?`, `target?` | Sent once, immediately after spawn. The child exits with code 2 if `start` does not arrive within 10 s or `v` ≠ 1. |
 | `stop` | — | Graceful stop. The launcher arms a 5 s timer; if the child has not exited by then, `TerminateJobObject`. |
+| `ice-restart` | — | Test hook: trigger an ICE restart for every connected peer (`renegotiate`). |
+| `kick` | `peer_id` | Test hook: kick a viewer over the control DataChannel (then signaling), same as the session window's Kick button. |
 
 **`target`** (tag `kind`) is one of:
 - `{"kind":"pick"}`: show the picker in the session window.
@@ -80,9 +82,10 @@ While the child runs, the launcher hides its window. On exit it re-shows the win
 These are the automation hooks used by `tools/session-verify/` and the Phase 3+ harnesses. They are stable, and nothing else is.
 
 - **Launcher window:** class `FenestraLauncher`.
-  - `WM_COMMAND` ids: 101 Share, 102 Watch, 103 Stop, 104 Quit, 105 Copy link, 106 Open, 110 LAN, 111 WAN.
+  - `WM_COMMAND` ids: 101 Share, 102 Watch, 103 Stop, 104 Quit, 105 Copy link, 106 Open, 110 LAN, 111 WAN, 112 `ice-restart` (no control; test hook).
   - Static control ids: 130 status text, 131 link text. Room edit: 120.
 - **Session window:** class `FenestraSession`. It is excluded from capture with `WDA_EXCLUDEFROMCAPTURE`.
+- **Test env var:** `FENESTRA_TEST_PROFILE=high|main` overrides the starting H.264 profile in `fenestra-session.exe` (used to exercise Firefox refusal).
 
 ## Launcher footprint
 

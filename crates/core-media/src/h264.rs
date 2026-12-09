@@ -135,6 +135,12 @@ impl<'a> BitReader<'a> {
     pub fn new(data: &'a [u8]) -> Self {
         Self { data, bit: 0 }
     }
+    pub fn pos(&self) -> usize {
+        self.bit
+    }
+    pub fn remaining(&self) -> usize {
+        (self.data.len() * 8).saturating_sub(self.bit)
+    }
     pub fn u1(&mut self) -> Result<u32, ParseError> {
         let byte = *self.data.get(self.bit / 8).ok_or(ParseError::Eof)?;
         let v = (byte >> (7 - (self.bit % 8))) & 1;
@@ -457,6 +463,193 @@ pub fn ensure_parameter_sets(au: &[u8], sps: &[u8], pps: &[u8]) -> Option<Vec<u8
     Some(out)
 }
 
+/// MSB-first bit writer for building an RBSP.
+struct BitWriter {
+    buf: Vec<u8>,
+    bit_in_byte: u8,
+}
+
+impl BitWriter {
+    fn new() -> Self {
+        Self { buf: Vec::new(), bit_in_byte: 0 }
+    }
+    fn write_bit(&mut self, b: u32) {
+        if self.bit_in_byte == 0 {
+            self.buf.push(0);
+        }
+        if b & 1 != 0 {
+            let last = self.buf.last_mut().unwrap();
+            *last |= 1 << (7 - self.bit_in_byte);
+        }
+        self.bit_in_byte = (self.bit_in_byte + 1) & 7;
+    }
+    fn write_bits(&mut self, val: u32, n: u32) {
+        for i in (0..n).rev() {
+            self.write_bit((val >> i) & 1);
+        }
+    }
+    fn copy_bits(&mut self, src: &[u8], start: usize, end: usize) {
+        for bit in start..end {
+            let b = (src[bit / 8] >> (7 - (bit % 8))) & 1;
+            self.write_bit(b as u32);
+        }
+    }
+    fn finish_rbsp(mut self) -> Vec<u8> {
+        self.write_bit(1); // rbsp_stop_one_bit
+        self.buf
+    }
+}
+
+/// Re-insert H.264 emulation-prevention bytes (`00 00 03`) into an RBSP and
+/// prepend the 1-byte NAL header.
+pub fn rbsp_to_nal(header: u8, rbsp: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(rbsp.len() + 8);
+    out.push(header);
+    let mut zeros = 0u32;
+    for &b in rbsp {
+        if zeros >= 2 && b <= 3 {
+            out.push(3);
+            zeros = 0;
+        }
+        out.push(b);
+        zeros = if b == 0 { zeros + 1 } else { 0 };
+    }
+    out
+}
+
+/// Ensure an SPS NAL signals BT.709 studio range (`video_full_range_flag = 0`,
+/// `colour_primaries = 1`, `transfer_characteristics = 1`, `matrix_coefficients = 1`).
+/// Returns `None` if the SPS already carries those exact VUI tags (so NVIDIA
+/// streams pass through untouched) or cannot be parsed.
+pub fn ensure_sps_bt709_vui(sps_nal: &[u8]) -> Option<Vec<u8>> {
+    if sps_nal.first().map(|h| h & 0x1f) != Some(nal_type::SPS) {
+        return None;
+    }
+    let rbsp = nal_to_rbsp(&sps_nal[1..]);
+    let last_nz = rbsp.iter().rposition(|&b| b != 0)?;
+    let rbsp_bits = last_nz * 8 + (7 - rbsp[last_nz].trailing_zeros() as usize);
+
+    let mut r = BitReader::new(&rbsp);
+    let profile_idc = r.u(8).ok()? as u8;
+    let _constraint_flags = r.u(8).ok()?;
+    let _level_idc = r.u(8).ok()?;
+    let _sps_id = r.ue().ok()?;
+    if matches!(profile_idc, 100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135) {
+        let chroma_format_idc = r.ue().ok()?;
+        if chroma_format_idc == 3 {
+            r.u1().ok()?;
+        }
+        r.ue().ok()?;
+        r.ue().ok()?;
+        r.u1().ok()?;
+        if r.flag().ok()? {
+            let n = if chroma_format_idc != 3 { 8 } else { 12 };
+            for i in 0..n {
+                if r.flag().ok()? {
+                    skip_scaling_list(&mut r, if i < 6 { 16 } else { 64 }).ok()?;
+                }
+            }
+        }
+    }
+    r.ue().ok()?; // log2_max_frame_num_minus4
+    match r.ue().ok()? {
+        0 => {
+            r.ue().ok()?;
+        }
+        1 => {
+            r.u1().ok()?;
+            r.se().ok()?;
+            r.se().ok()?;
+            let n = r.ue().ok()?;
+            for _ in 0..n {
+                r.se().ok()?;
+            }
+        }
+        _ => {}
+    }
+    r.ue().ok()?; // max_num_ref_frames
+    r.u1().ok()?; // gaps_in_frame_num_value_allowed_flag
+    r.ue().ok()?; // pic_width_in_mbs_minus1
+    r.ue().ok()?; // pic_height_in_map_units_minus1
+    let frame_mbs_only = r.flag().ok()?;
+    if !frame_mbs_only {
+        r.u1().ok()?;
+    }
+    r.u1().ok()?; // direct_8x8_inference_flag
+    if r.flag().ok()? {
+        r.ue().ok()?;
+        r.ue().ok()?;
+        r.ue().ok()?;
+        r.ue().ok()?;
+    }
+
+    let vui_flag_pos = r.pos();
+    if vui_flag_pos >= rbsp_bits {
+        return None;
+    }
+    let vui_present = r.flag().ok()?;
+    let mut w = BitWriter::new();
+    if !vui_present {
+        w.copy_bits(&rbsp, 0, vui_flag_pos);
+        w.write_bit(1); // vui_parameters_present_flag
+        w.write_bit(0); // aspect_ratio_info_present_flag
+        w.write_bit(0); // overscan_info_present_flag
+        w.write_bit(1); // video_signal_type_present_flag
+        w.write_bits(5, 3); // video_format = Unspecified
+        w.write_bit(0); // video_full_range_flag = studio (16-235)
+        w.write_bit(1); // colour_description_present_flag
+        w.write_bits(1, 8); // colour_primaries = BT.709
+        w.write_bits(1, 8); // transfer_characteristics = BT.709
+        w.write_bits(1, 8); // matrix_coefficients = BT.709
+        w.write_bit(0); // chroma_loc_info_present_flag
+        w.write_bit(0); // timing_info_present_flag
+        w.write_bit(0); // nal_hrd_parameters_present_flag
+        w.write_bit(0); // vcl_hrd_parameters_present_flag
+        w.write_bit(0); // pic_struct_present_flag
+        w.write_bit(0); // bitstream_restriction_flag
+        return Some(rbsp_to_nal(sps_nal[0], &w.finish_rbsp()));
+    }
+
+    if r.flag().ok()? {
+        // aspect_ratio_info_present_flag
+        if r.u(8).ok()? == 255 {
+            r.u(16).ok()?;
+            r.u(16).ok()?;
+        }
+    }
+    if r.flag().ok()? {
+        // overscan_info_present_flag
+        r.u1().ok()?;
+    }
+    let vst_pos = r.pos();
+    let vst_present = r.flag().ok()?;
+    let (video_format, rest_start) = if vst_present {
+        let vf = r.u(3).ok()?;
+        let full_range = r.flag().ok()?;
+        let colour_desc = r.flag().ok()?;
+        let (p, t, m) = if colour_desc { (r.u(8).ok()?, r.u(8).ok()?, r.u(8).ok()?) } else { (0, 0, 0) };
+        if !full_range && colour_desc && (p, t, m) == (1, 1, 1) {
+            return None;
+        }
+        (vf, r.pos())
+    } else {
+        (5, r.pos())
+    };
+    if rest_start > rbsp_bits {
+        return None;
+    }
+    w.copy_bits(&rbsp, 0, vst_pos);
+    w.write_bit(1); // video_signal_type_present_flag
+    w.write_bits(video_format, 3);
+    w.write_bit(0); // video_full_range_flag = studio (16-235)
+    w.write_bit(1); // colour_description_present_flag
+    w.write_bits(1, 8); // colour_primaries = BT.709
+    w.write_bits(1, 8); // transfer_characteristics = BT.709
+    w.write_bits(1, 8); // matrix_coefficients = BT.709
+    w.copy_bits(&rbsp, rest_start, rbsp_bits);
+    Some(rbsp_to_nal(sps_nal[0], &w.finish_rbsp()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -540,5 +733,57 @@ mod tests {
         s.observe_au(&au);
         s.observe_au(&[0, 0, 0, 1, 0x41, 0b1010_1000]);
         assert_eq!((s.idr_count, s.i_slices, s.b_slices, s.idr_without_sps_pps), (1, 1, 1, 0));
+    }
+
+    fn build_sps_with_vui(vui: Option<&[u8]>) -> Vec<u8> {
+        let mut w = BitWriter::new();
+        w.write_bits(66, 8); // profile_idc = Baseline
+        w.write_bits(0xc0, 8); // constraint_set0+1
+        w.write_bits(42, 8); // level_idc = 4.2
+        w.write_bit(1); // sps_id = 0 (ue)
+        w.write_bit(1); // log2_max_frame_num_minus4 = 0
+        w.write_bit(1); // pic_order_cnt_type = 0
+        w.write_bit(1); // log2_max_pic_order_cnt_lsb_minus4 = 0
+        w.write_bits(0b010, 3); // max_num_ref_frames = 1
+        w.write_bit(0); // gaps_in_frame_num_value_allowed_flag
+        // 1920x1080 -> 120x68 MBs (119, 67 -> ue)
+        // ue(119): 120 = 0b0111_1000 (7 bits -> 6 leading zeros)
+        w.write_bits(120, 13);
+        // ue(67): 68 = 0b0100_0100 (7 bits -> 6 leading zeros)
+        w.write_bits(68, 13);
+        w.write_bit(1); // frame_mbs_only_flag = 1
+        w.write_bit(1); // direct_8x8_inference_flag = 1
+        w.write_bit(0); // frame_cropping_flag = 0
+        match vui {
+            None => w.write_bit(0),
+            Some(bits) => {
+                w.write_bit(1);
+                for &b in bits {
+                    w.write_bit(b as u32);
+                }
+            }
+        }
+        rbsp_to_nal(0x67, &w.finish_rbsp())
+    }
+
+    #[test]
+    fn vui_rewrites_intel_style_and_preserves_geometry() {
+        // Intel style: aspect=0, overscan=0, vst=1, vf=5 (101), full=0, colour_desc=0, trailing=000000
+        let sps = build_sps_with_vui(Some(&[0, 0, 1, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]));
+        let rewritten = ensure_sps_bt709_vui(&sps).expect("should rewrite");
+        let parsed = parse_sps(&rewritten).unwrap();
+        assert_eq!((parsed.profile_idc, parsed.level_idc, parsed.width, parsed.height), (66, 42, 1920, 1088));
+        assert!(parsed.is_constrained_baseline());
+        // Already BT.709 studio -> second pass is a no-op (None).
+        assert_eq!(ensure_sps_bt709_vui(&rewritten), None);
+    }
+
+    #[test]
+    fn vui_inserts_when_absent() {
+        let sps = build_sps_with_vui(None);
+        let rewritten = ensure_sps_bt709_vui(&sps).expect("should insert VUI");
+        let parsed = parse_sps(&rewritten).unwrap();
+        assert_eq!((parsed.profile_idc, parsed.level_idc, parsed.width, parsed.height), (66, 42, 1920, 1088));
+        assert_eq!(ensure_sps_bt709_vui(&rewritten), None);
     }
 }

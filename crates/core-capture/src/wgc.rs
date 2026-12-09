@@ -166,11 +166,13 @@ impl Capture {
     /// starting frame delivery. `notify` is called (from a WGC thread) when a
     /// new frame lands in an empty mailbox.
     pub fn new(gpu: &Gpu, source: CaptureSource, opts: CaptureOptions, notify: impl Fn() + Send + Sync + 'static) -> Result<Self> {
-        let item = source.item()?;
-        let size = item.Size()?;
-        let rt = winrt_device(gpu)?;
-        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&rt, opts.pixel_format, opts.buffers, size)?;
-        let session = pool.CreateCaptureSession(&item)?;
+        let ctx = |step: &'static str| move |e: windows::core::Error| windows::core::Error::new(e.code(), format!("{step}: {}", e.message()));
+        let item = source.item().map_err(ctx("item"))?;
+        let size = item.Size().map_err(ctx("size"))?;
+        let rt = winrt_device(gpu).map_err(ctx("winrt_device"))?;
+        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&rt, opts.pixel_format, opts.buffers, size)
+            .map_err(|e| windows::core::Error::new(e.code(), format!("pool ({}x{}): {}", size.Width, size.Height, e.message())))?;
+        let session = pool.CreateCaptureSession(&item).map_err(ctx("session"))?;
         let border_result = session.SetIsBorderRequired(false);
         let _ = session.SetIsCursorCaptureEnabled(opts.cursor);
         set_min_interval(&session, opts.min_update_interval.unwrap_or_else(|| min_interval_for(opts.fps)));

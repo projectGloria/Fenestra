@@ -1,0 +1,48 @@
+<!doctype html>
+<!-- Latency source for the Phase 3 harness (tools/session-verify/rtc.mjs).
+     Paints Date.now() (low 32 bits, ms) as a barcode in the middle band of the
+     window every rAF, over moving content. The viewer decodes it from each
+     received frame and subtracts it from its own Date.now() (same machine,
+     same clock). Cells are sized in fractions of the frame, so window chrome
+     and scaling do not matter.
+     ?motion=full -> full-frame motion everywhere (bitrate adherence). -->
+<html><head><title>Fenestra clock source</title>
+<style>html,body{margin:0;background:#000;overflow:hidden}canvas{display:block}</style></head>
+<body><canvas id=c></canvas><script>
+const BITS = 32, CELLS = BITS + 2; // white sync, 32 bits (MSB first), black sync
+const full = new URLSearchParams(location.search).get("motion") === "full";
+const c = document.getElementById("c"), g = c.getContext("2d");
+let n = 0;
+function resize() { c.width = innerWidth; c.height = innerHeight; }
+addEventListener("resize", resize); resize();
+function tick() {
+  const W = c.width, H = c.height;
+  if (full) {
+    const grad = g.createLinearGradient((n * 7) % W, 0, W - (n * 5) % W, H);
+    grad.addColorStop(0, `hsl(${n % 360},70%,40%)`);
+    grad.addColorStop(1, `hsl(${(n * 3 + 180) % 360},70%,55%)`);
+    g.fillStyle = grad; g.fillRect(0, 0, W, H);
+    for (let i = 0; i < 60; i++) {
+      const x = (Math.sin(n * 0.03 + i) * 0.5 + 0.5) * (W - 120), y = ((n * (2 + i % 7) + i * 97) % (H + 120)) - 120;
+      g.fillStyle = `hsl(${(i * 37 + n) % 360},80%,${30 + i % 50}%)`; g.fillRect(x, y, 120, 120);
+    }
+  } else {
+    g.fillStyle = "#202830"; g.fillRect(0, 0, W, H);
+    for (let i = 0; i < 12; i++) {
+      g.fillStyle = `hsl(${(i * 30 + n) % 360},60%,50%)`;
+      g.fillRect((n * (3 + i) + i * 160) % W, (i * 90) % (H * 0.35), 100, 70);
+      g.fillRect(W - (n * (2 + i) + i * 140) % W, H * 0.62 + (i * 37) % (H * 0.3), 90, 60);
+    }
+  }
+  const t = Date.now() >>> 0;
+  const x0 = W * 0.02, cw = (W * 0.96) / CELLS, y0 = H * 0.42, ch = H * 0.16;
+  for (let i = 0; i < CELLS; i++) {
+    const bit = i === 0 ? 1 : i === CELLS - 1 ? 0 : (t >>> (BITS - i)) & 1;
+    g.fillStyle = bit ? "#fff" : "#000";
+    g.fillRect(x0 + i * cw, y0, cw + 1, ch);
+  }
+  n++;
+  requestAnimationFrame(tick);
+}
+requestAnimationFrame(tick);
+</script></body></html>

@@ -30,6 +30,7 @@ use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITH
 use crate::encoder::{self, Encoder, EncoderConfig, ME_TRANSFORM_HAVE_OUTPUT, ME_TRANSFORM_NEED_INPUT};
 use crate::keyframe::KeyframePolicy;
 use crate::profile::{Preset, Profile};
+use crate::rate::RateGovernor;
 use crate::verify::{self, ParamSets, StreamVerifier, Verdict};
 
 const RING: usize = 4;
@@ -117,6 +118,8 @@ pub struct PipelineStats {
     pub forced_idrs: u64,
     pub keyframe_requests: u64,
     pub param_sets_prepended: u64,
+    pub vui_rewritten: u64,
+    pub rate_stepdowns: u32,
     pub encoder_restarts: u64,
     pub capture: CaptureStats,
     pub converter_rebuilds: u32,
@@ -263,6 +266,7 @@ struct Worker {
     /// Force an IDR on the next submit (first live frame after preflight).
     force_next: bool,
     policy: KeyframePolicy,
+    governor: RateGovernor,
     t0: Instant,
     last_pts: i64,
     last_submit: Option<Instant>,
@@ -302,6 +306,7 @@ impl Worker {
         let ring = make_ring(&gpu, preset).map_err(s)?;
         let mut w = Worker {
             policy: KeyframePolicy::new(cfg.idr_period, cfg.idr_min_gap),
+            governor: RateGovernor::new(preset.bitrate, Instant::now()),
             profile: cfg.profile,
             preset,
             cfg,
@@ -442,7 +447,9 @@ impl Worker {
         st.forced_idrs = self.policy.forced;
         if let Some(a) = &self.active {
             st.param_sets_prepended = a.params.prepended;
+            st.vui_rewritten = a.params.vui_rewritten;
         }
+        st.rate_stepdowns = self.governor.stepdowns;
     }
 
     fn pts_now(&mut self, at: Instant) -> i64 {
@@ -553,10 +560,11 @@ impl Worker {
             self.policy.on_idr(now);
         }
         let verdict = a.verifier.observe(&data);
+        let len = data.len();
         {
             let mut st = self.stats.lock().unwrap();
             st.aus += 1;
-            st.bytes += data.len() as u64;
+            st.bytes += len as u64;
             st.idrs += idr as u64;
         }
         if let Some(Verdict::Violation(reason)) = verdict {
@@ -565,7 +573,23 @@ impl Worker {
             self.fallback_after(profile).map_err(|e| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, e))?;
             return Ok(None);
         }
+        if let Some(next_preset) = self.governor.observe(len, now, self.preset) {
+            self.apply_preset(next_preset)?;
+        }
         Ok(Some(EncodedAu { data, pts_100ns: s.time_100ns, keyframe: idr, profile: self.profile }))
+    }
+
+    fn apply_preset(&mut self, p: Preset) -> Result<()> {
+        let dims_changed = p.width != self.preset.width || p.height != self.preset.height;
+        self.preset = p;
+        if dims_changed {
+            self.conv = Converter::new(&self.gpu, p.width, p.height)?;
+            self.ring = make_ring(&self.gpu, p)?;
+            self.ring_next = 0;
+            self.last_slot = None;
+        }
+        self.capture.set_fps(p.fps);
+        self.open_encoder(self.profile)
     }
 
     fn fallback_after(&mut self, rejected: Profile) -> std::result::Result<(), String> {
@@ -597,13 +621,8 @@ impl Worker {
             Msg::EncDead { .. } | Msg::Frame => {}
             Msg::Keyframe => self.policy.request(),
             Msg::SetPreset(p) if p != self.preset => {
-                self.preset = p;
-                self.conv = Converter::new(&self.gpu, p.width, p.height)?;
-                self.ring = make_ring(&self.gpu, p)?;
-                self.ring_next = 0;
-                self.last_slot = None;
-                self.capture.set_fps(p.fps);
-                self.open_encoder(self.profile)?;
+                self.governor.reset(p.bitrate, Instant::now());
+                self.apply_preset(p)?;
             }
             Msg::SetPreset(_) => {}
             Msg::Start(reply) => {

@@ -4,12 +4,14 @@
 //! Inputs (all funnelled into [`Ev`]): launcher IPC, signaling events,
 //! session-window clicks and pipeline output.
 
+use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use core_media::{PipelineConfig, PipelineEvent, Preset, VideoPipeline};
 use core_rtc::signaling::close;
-use core_rtc::{ServerMsg, SignalClient, SignalEvent};
+use core_rtc::{HostCmd, HostEvent, RtcHost, ServerMsg, SignalClient, SignalEvent};
 use fenestra_ipc::{self as ipc, EndReason, Mode, PresetId, Start, Target, ToChild, ToLauncher};
 use serde_json::json;
 
@@ -21,6 +23,7 @@ pub enum Ev {
     Signal(u64, SignalEvent),
     Ui(UiCmd),
     Pipe(PipelineEvent),
+    Rtc(HostEvent),
 }
 
 impl Ev {
@@ -30,6 +33,7 @@ impl Ev {
             Ev::Signal(..) => "signal",
             Ev::Ui(_) => "ui",
             Ev::Pipe(_) => "pipeline",
+            Ev::Rtc(_) => "rtc",
         }
     }
 }
@@ -51,6 +55,11 @@ pub struct Engine {
     backoff: Duration,
     pipeline: Option<VideoPipeline>,
     viewers: Vec<String>,
+    /// Share: str0m peers, one per viewer.
+    rtc: Option<RtcHost>,
+    /// Viewers that have a peer, by peer_id -> joined_at (a changed joined_at = rejoin).
+    peers: HashMap<String, u64>,
+    notes: HashMap<String, String>,
     source_label: String,
     rate_t0: Instant,
     rate_aus: u64,
@@ -89,6 +98,9 @@ impl Engine {
             backoff: Duration::from_secs(1),
             pipeline: None,
             viewers: Vec::new(),
+            rtc: None,
+            peers: HashMap::new(),
+            notes: HashMap::new(),
             source_label: String::new(),
             rate_t0: Instant::now(),
             rate_aus: 0,
@@ -103,6 +115,9 @@ impl Engine {
         if let Some(p) = self.pipeline.take() {
             p.stop();
         }
+        if let Some(r) = self.rtc.take() {
+            r.stop();
+        }
         if let Some(s) = self.sig.take() {
             s.close();
         }
@@ -113,6 +128,15 @@ impl Engine {
     fn main_loop(&mut self) -> End {
         if self.cfg.mode == Mode::Watch && self.cfg.room_code.is_none() {
             return (EndReason::Error, "no room code to watch".into());
+        }
+        if self.cfg.mode == Mode::Share {
+            let tx = self.tx.clone();
+            match RtcHost::start(move |e| {
+                let _ = tx.send(Ev::Rtc(e));
+            }) {
+                Ok(h) => self.rtc = Some(h),
+                Err(e) => return (EndReason::Error, format!("WebRTC: {e}")),
+            }
         }
         self.connect();
         if self.cfg.mode == Mode::Share {
@@ -244,11 +268,23 @@ impl Engine {
                 if !self.joined {
                     self.on_joined();
                 }
-                self.viewers = viewers.into_iter().map(|v| v.peer_id).collect();
+                self.viewers = viewers.iter().map(|v| v.peer_id.clone()).collect();
                 to_launcher(&ToLauncher::Viewers { count: self.viewers.len() as u32 });
-                let list = self.viewers.clone();
-                ui::update(|v| v.viewers = list);
-                // Phase 3: a new viewer gets an offer from its own str0m peer.
+                if self.cfg.mode == Mode::Share {
+                    // New viewer, or same id with a new joined_at (reload): fresh peer + offer.
+                    for v in &viewers {
+                        if self.peers.get(&v.peer_id) != Some(&v.joined_at) {
+                            self.peers.insert(v.peer_id.clone(), v.joined_at);
+                            self.notes.remove(&v.peer_id);
+                            self.rtc_cmd(HostCmd::AddPeer(v.peer_id.clone()));
+                        }
+                    }
+                    let gone: Vec<String> = self.peers.keys().filter(|p| !self.viewers.contains(p)).cloned().collect();
+                    for p in gone {
+                        self.drop_peer(&p);
+                    }
+                }
+                self.refresh_viewers();
             }
             ServerMsg::Joined { room_code } => {
                 self.joined = true;
@@ -258,13 +294,20 @@ impl Engine {
                     v.detail = "Waiting for the host's stream. (Native playback arrives with the native viewer, Phase 5.)".into();
                 });
             }
+            ServerMsg::Answer { from, sdp } if self.cfg.mode == Mode::Share => self.rtc_cmd(HostCmd::Answer { peer: from, sdp }),
+            ServerMsg::Ice { from, candidate } if self.cfg.mode == Mode::Share => {
+                if let Some(c) = candidate.get("candidate").and_then(|c| c.as_str()).filter(|c| !c.is_empty()) {
+                    self.rtc_cmd(HostCmd::RemoteIce { peer: from, candidate: c.to_string() });
+                }
+            }
             ServerMsg::Offer { from, .. } | ServerMsg::Answer { from, .. } | ServerMsg::Renegotiate { from, .. } | ServerMsg::Ice { from, .. } => {
-                eprintln!("session: signaling from {from} ignored (WebRTC not wired yet)");
+                // Watch: the native viewer (decode + render) is Phase 5.
+                eprintln!("session: signaling from {from} ignored (native viewer is Phase 5)");
             }
             ServerMsg::PeerLeft { peer_id } => {
                 self.viewers.retain(|p| p != &peer_id);
-                let list = self.viewers.clone();
-                ui::update(|v| v.viewers = list);
+                self.drop_peer(&peer_id);
+                self.refresh_viewers();
             }
             ServerMsg::Kicked { reason } => return Some((EndReason::Kicked, reason)),
             ServerMsg::Error { code, message } => {
@@ -296,6 +339,67 @@ impl Engine {
         });
     }
 
+    // ----------------------------------------------------------------- rtc
+
+    fn rtc_cmd(&self, c: HostCmd) {
+        if let Some(r) = &self.rtc {
+            r.send(c);
+        }
+    }
+
+    fn drop_peer(&mut self, id: &str) {
+        if self.peers.remove(id).is_some() {
+            self.rtc_cmd(HostCmd::RemovePeer(id.to_string()));
+        }
+        self.notes.remove(id);
+    }
+
+    fn refresh_viewers(&self) {
+        let (list, notes) = (self.viewers.clone(), self.notes.clone());
+        ui::update(|v| {
+            v.viewers = list;
+            v.notes = notes;
+        });
+    }
+
+    fn on_rtc(&mut self, e: HostEvent) -> Option<End> {
+        match e {
+            HostEvent::Offer { peer, sdp, renegotiate } => {
+                let ty = if renegotiate { "renegotiate" } else { "offer" };
+                self.send(json!({"type": ty, "target": peer, "sdp": sdp}));
+            }
+            HostEvent::Connected { peer } => {
+                eprintln!("session: peer {peer} connected");
+                self.notes.remove(&peer);
+                self.refresh_viewers();
+            }
+            HostEvent::NeedKeyframe { peer, why } => {
+                eprintln!("session: keyframe for {peer} ({why})");
+                if let Some(p) = &self.pipeline {
+                    p.request_keyframe();
+                }
+            }
+            HostEvent::Ice { peer, state } => eprintln!("session: peer {peer} ICE {state}"),
+            HostEvent::Refused { peer, reason, firefox } => {
+                eprintln!("session: peer {peer} refused: {reason}");
+                let note = if firefox { "needs Chrome or Edge" } else { "cannot decode this stream" };
+                self.notes.insert(peer, note.into());
+                self.refresh_viewers();
+            }
+            HostEvent::Kicked { peer, reason } => {
+                self.send(json!({"type":"kick","target":peer,"reason":reason}));
+            }
+            HostEvent::Closed { peer, reason } => {
+                eprintln!("session: peer {peer} closed: {reason}");
+            }
+            HostEvent::Stats { peer, bytes, packets, plis, firs, nacks, rtt_ms } => {
+                eprintln!("session: stats {peer} bytes={bytes} packets={packets} pli={plis} fir={firs} nack={nacks} rtt_ms={rtt_ms:?}");
+            }
+            HostEvent::Info(m) => eprintln!("session: {m}"),
+        }
+        None
+    }
+
     // ---------------------------------------------------------------- media
 
     fn start_share(&mut self, t: &Target) -> Result<(), String> {
@@ -307,7 +411,13 @@ impl Engine {
             v.detail = format!("GPU: {}", r.adapter_name);
         });
         let tx = self.tx.clone();
-        let cfg = PipelineConfig::new(r.adapter_luid, r.source, preset(self.cfg.preset));
+        let mut cfg = PipelineConfig::new(r.adapter_luid, r.source, preset(self.cfg.preset));
+        // Test hook: start with another profile (exercises the Firefox refusal path).
+        match std::env::var("FENESTRA_TEST_PROFILE").as_deref() {
+            Ok("high") => cfg.profile = core_media::Profile::High,
+            Ok("main") => cfg.profile = core_media::Profile::Main,
+            _ => {}
+        }
         let p = VideoPipeline::new(cfg, move |e| {
             let _ = tx.send(Ev::Pipe(e));
         })?;
@@ -322,7 +432,6 @@ impl Engine {
     fn on_pipeline(&mut self, e: PipelineEvent) -> Option<End> {
         match e {
             PipelineEvent::Au(au) => {
-                // Phase 3: fan out to every connected peer.
                 self.rate_aus += 1;
                 self.rate_bytes += au.data.len() as u64;
                 let dt = self.rate_t0.elapsed();
@@ -335,9 +444,14 @@ impl Engine {
                     self.rate_aus = 0;
                     self.rate_bytes = 0;
                 }
+                let data: Arc<[u8]> = au.data.into();
+                self.rtc_cmd(HostCmd::Au { data, pts_100ns: au.pts_100ns, keyframe: au.keyframe });
             }
             PipelineEvent::EncoderStarted { name, profile, preset } => {
                 self.encoder_line = format!("{} \u{00b7} {profile:?} \u{00b7} {}", name.trim(), preset.name);
+                if let Ok(plid) = u32::from_str_radix(profile.sdp_profile_level_id(), 16) {
+                    self.rtc_cmd(HostCmd::SetProfile(plid));
+                }
             }
             PipelineEvent::ProfileRejected { profile, reason } => eprintln!("session: profile {profile:?} rejected: {reason}"),
             PipelineEvent::SourceClosed => return Some((EndReason::SourceClosed, String::new())),
@@ -358,16 +472,27 @@ impl Engine {
         match ev {
             Ev::Ipc(Some(ToChild::Stop)) | Ev::Ipc(None) => Some((EndReason::Stopped, String::new())),
             Ev::Ipc(Some(ToChild::Start(_))) => None,
+            Ev::Ipc(Some(ToChild::IceRestart)) => {
+                self.rtc_cmd(HostCmd::IceRestart(None));
+                None
+            }
             Ev::Signal(gen, e) if gen == self.sig_gen => self.on_signal(e),
             Ev::Signal(..) => None,
             Ev::Ui(UiCmd::Stop) => Some((EndReason::Stopped, String::new())),
             Ev::Ui(UiCmd::Pick(t)) => self.start_share(&t).err().map(|e| (EndReason::Error, e)),
-            Ev::Ui(UiCmd::Kick(peer)) => {
-                // Phase 3: send {"type":"kicked"} over the control DataChannel first.
-                self.send(json!({"type":"kick","target":peer,"reason":"Removed by the host"}));
+            Ev::Ipc(Some(ToChild::Kick { peer_id })) | Ev::Ui(UiCmd::Kick(peer_id)) => {
+                let peer = peer_id;
+                // `kicked` goes over the control DataChannel first; the signaling
+                // kick follows when the host reports the peer closed (HostEvent::Kicked).
+                if self.rtc.is_some() {
+                    self.rtc_cmd(HostCmd::Kick { peer, reason: "Removed by the host".into() });
+                } else {
+                    self.send(json!({"type":"kick","target":peer,"reason":"Removed by the host"}));
+                }
                 None
             }
             Ev::Pipe(e) => self.on_pipeline(e),
+            Ev::Rtc(e) => self.on_rtc(e),
         }
     }
 }

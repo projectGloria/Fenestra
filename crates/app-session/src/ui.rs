@@ -36,6 +36,8 @@ pub struct View {
     pub room: Option<String>,
     pub share_url: Option<String>,
     pub viewers: Vec<String>,
+    /// Per-viewer note shown after the id (e.g. "needs Chrome or Edge").
+    pub notes: std::collections::HashMap<String, String>,
     pub max_viewers: usize,
     pub picker: Option<Vec<Choice>>,
     scroll: usize,
@@ -307,7 +309,12 @@ unsafe fn paint(h: HWND) {
             }
             for (i, id) in v.viewers.iter().enumerate() {
                 let y = 230 + i as i32 * 34;
-                p.text(id, rect(16, y, wl - 140, 30, s), p.regular, 0x1a1a1a, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+                let label = match v.notes.get(id) {
+                    Some(n) => format!("{id} \u{00b7} {n}"),
+                    None => id.clone(),
+                };
+                let color = if v.notes.contains_key(id) { 0x2020b0 } else { 0x1a1a1a };
+                p.text(&label, rect(16, y, wl - 140, 30, s), p.regular, color, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
                 let r = rect(wl - 96, y, 80, 30, s);
                 let idx = hits.len();
                 p.button("Kick", r, v.hover == Some(idx), false);

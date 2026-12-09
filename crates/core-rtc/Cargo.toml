@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+str0m = { workspace = true, default-features = false, features = ["wincrypto"] }
 serde.workspace = true
 serde_json.workspace = true
 tungstenite = { version = "0.30", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }

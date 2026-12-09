@@ -51,6 +51,8 @@ const ID_COPY: u16 = 105;
 const ID_OPEN: u16 = 106;
 const ID_LAN: u16 = 110;
 const ID_WAN: u16 = 111;
+/// Test hook (no control): forward `ice-restart` to the session child.
+const ID_ICE_RESTART: u16 = 112;
 const ID_EDIT: u16 = 120;
 const ID_STATUS: u16 = 130;
 const ID_LINK: u16 = 131;
@@ -409,6 +411,13 @@ fn on_command(hwnd: HWND, id: u16) {
         }
         ID_STOP => {
             with_app(|a| a.stop(hwnd));
+        }
+        ID_ICE_RESTART => {
+            with_app(|a| {
+                if let Some(w) = a.session.as_mut().and_then(|s| s.stdin.as_mut()) {
+                    let _ = ipc::write_line(w, &ToChild::IceRestart);
+                }
+            });
         }
         ID_QUIT => {
             let running = with_app(|a| {

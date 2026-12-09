@@ -73,33 +73,55 @@ impl StreamVerifier {
 }
 
 /// Latest SPS / PPS seen in the stream (or from the MFT sequence header),
-/// used to guarantee SPS+PPS precede every IDR.
+/// used to guarantee SPS+PPS precede every IDR and BT.709 VUI tags are
+/// present on SPS NALs (Intel QSV omits colour description).
 #[derive(Default, Debug, Clone)]
 pub struct ParamSets {
     pub sps: Option<Vec<u8>>,
     pub pps: Option<Vec<u8>>,
     pub prepended: u64,
+    pub vui_rewritten: u64,
 }
 
 impl ParamSets {
     pub fn learn(&mut self, annex_b: &[u8]) {
         for nal in split_annex_b(annex_b) {
             match nal.nal_type() {
-                nal_type::SPS => self.sps = Some(nal.0.to_vec()),
+                nal_type::SPS => {
+                    let sps = crate::h264::ensure_sps_bt709_vui(nal.0).unwrap_or_else(|| nal.0.to_vec());
+                    self.sps = Some(sps);
+                }
                 nal_type::PPS => self.pps = Some(nal.0.to_vec()),
                 _ => {}
             }
         }
     }
 
-    /// Learn from `au`, then return it with SPS+PPS prepended if it is an
-    /// IDR access unit that lacks them.
+    /// Learn from `au`, rewrite any SPS lacking BT.709 studio VUI tags, and
+    /// prepend SPS+PPS if `au` is an IDR access unit that lacks them.
     pub fn fix(&mut self, au: Vec<u8>) -> Vec<u8> {
         self.learn(&au);
+        let mut au = if split_annex_b(&au).any(|n| n.nal_type() == nal_type::SPS && crate::h264::ensure_sps_bt709_vui(n.0).is_some()) {
+            let mut out = Vec::with_capacity(au.len() + 16);
+            for nal in split_annex_b(&au) {
+                out.extend_from_slice(&[0, 0, 0, 1]);
+                if nal.nal_type() == nal_type::SPS {
+                    if let Some(rewritten) = crate::h264::ensure_sps_bt709_vui(nal.0) {
+                        self.vui_rewritten += 1;
+                        out.extend_from_slice(&rewritten);
+                        continue;
+                    }
+                }
+                out.extend_from_slice(nal.0);
+            }
+            out
+        } else {
+            au
+        };
         if let (Some(sps), Some(pps)) = (&self.sps, &self.pps) {
             if let Some(fixed) = crate::h264::ensure_parameter_sets(&au, sps, pps) {
                 self.prepended += 1;
-                return fixed;
+                au = fixed;
             }
         }
         au

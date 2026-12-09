@@ -52,6 +52,7 @@ fn main() {
         Some("cycles") => cycles(&args, idle_at_start),
         Some("rate") => rate(&args),
         Some("encbench") => encbench(&args),
+        Some("govern") => govern(&args),
         _ => {
             eprintln!("usage: phase2-verify probe | run ... | colorbars ...");
             2
@@ -679,5 +680,110 @@ fn encbench(args: &[String]) -> i32 {
         bytes as f64 * 8.0 / (got as f64 / 60.0) / 1e6
     );
     enc.shutdown();
+    0
+}
+
+fn govern(args: &[String]) -> i32 {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let _ = MFStartup(MF_VERSION, MFSTARTUP_LITE);
+        windows::Win32::Media::timeBeginPeriod(1);
+    }
+    let adapter = pick_adapter(args);
+    let secs_total = arg(args, "--seconds").and_then(|s| s.parse::<u64>().ok()).unwrap_or(60);
+    let mut preset = match arg(args, "--preset").as_deref() {
+        Some("wan") => Preset::WAN,
+        _ => Preset::LAN,
+    };
+    let gpu = Gpu::new(&adapter).unwrap();
+    let src = gpu.texture(1920, 1080, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_RENDER_TARGET).unwrap();
+    let mut rtv = None;
+    unsafe { gpu.device.CreateRenderTargetView(&src, None, Some(&mut rtv)) }.unwrap();
+    let rtv = rtv.unwrap();
+    let ctx1: ID3D11DeviceContext1 = gpu.context.cast().unwrap();
+
+    let open = |p: Preset| {
+        let cand = encoder::enumerate(adapter.luid).unwrap().into_iter().next().unwrap();
+        let ring: Vec<_> = (0..4).map(|_| gpu.texture(p.width, p.height, DXGI_FORMAT_NV12, D3D11_BIND_RENDER_TARGET).unwrap()).collect();
+        let conv = Converter::new(&gpu, p.width, p.height).unwrap();
+        let cfg = EncoderConfig { width: p.width, height: p.height, fps: p.fps, bitrate: p.bitrate, gop: p.fps * 4, profile: Profile::ConstrainedBaseline, quality_vs_speed: None };
+        let enc = Encoder::new(&gpu, &cand, &cfg).unwrap();
+        let es = enc.events().unwrap();
+        (cand.name, ring, conv, enc, es)
+    };
+    let (mut enc_name, mut ring, mut conv, mut enc, mut es) = open(preset);
+    let mut gov = core_media::rate::RateGovernor::new(preset.bitrate, Instant::now());
+    let t0 = Instant::now();
+    let mut last_log = t0;
+    let (mut sent, mut got, mut bytes_win, mut bytes_total) = (0u64, 0u64, 0u64, 0u64);
+    let mut next_frame = t0;
+
+    while t0.elapsed() < Duration::from_secs(secs_total) {
+        match es.next().unwrap() {
+            ME_TRANSFORM_NEED_INPUT => {
+                let interval = Duration::from_secs(1) / preset.fps;
+                next_frame = (next_frame + interval).max(Instant::now());
+                std::thread::sleep(next_frame.saturating_duration_since(Instant::now()));
+                let x = (sent as i32 * 53) % 1920;
+                unsafe {
+                    ctx1.ClearView(&rtv, &[((sent * 7) % 255) as f32 / 255.0, 0.25, 0.35, 1.0], None);
+                    for k in 0..12 {
+                        let lx = (x + k * 157) % 1760;
+                        let ty = ((sent as i32 * (3 + k) + k * 89) % 940).max(0);
+                        let r = windows::Win32::Foundation::RECT { left: lx, top: ty, right: lx + 160, bottom: ty + 140 };
+                        ctx1.ClearView(&rtv, &[0.95, 0.1 + (k as f32) * 0.07, 0.85 - (k as f32) * 0.06, 1.0], Some(&[r]));
+                    }
+                }
+                let slot = (sent % 4) as usize;
+                conv.blit(&src, (1920, 1080), &ring[slot]).unwrap();
+                let pts = t0.elapsed().as_nanos() as i64 / 100;
+                enc.submit(&ring[slot], pts, 10_000_000 / preset.fps as i64).unwrap();
+                sent += 1;
+            }
+            ME_TRANSFORM_HAVE_OUTPUT => {
+                if let Some(o) = enc.collect().unwrap() {
+                    let now = Instant::now();
+                    let len = o.data.len();
+                    bytes_win += len as u64;
+                    bytes_total += len as u64;
+                    got += 1;
+                    if last_log.elapsed() >= Duration::from_secs(5) {
+                        let dt = last_log.elapsed().as_secs_f64();
+                        println!("  t={:.0}s: {}x{}@{} {:.2} Mbps", t0.elapsed().as_secs_f64(), preset.width, preset.height, preset.fps, bytes_win as f64 * 8.0 / dt / 1e6);
+                        bytes_win = 0;
+                        last_log = now;
+                    }
+                    if let Some(next_p) = gov.observe(len, now, preset) {
+                        println!("  [governor] step-down @ {:.1}s: {}x{}@{} -> {}x{}@{}", t0.elapsed().as_secs_f64(), preset.width, preset.height, preset.fps, next_p.width, next_p.height, next_p.fps);
+                        enc.shutdown();
+                        drop(es);
+                        drop(enc);
+                        preset = next_p;
+                        (enc_name, ring, conv, enc, es) = open(preset);
+                        bytes_win = 0;
+                        last_log = Instant::now();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let total_secs = t0.elapsed().as_secs_f64();
+    println!(
+        "{}: {}x{}@{} final, {} frames in {:.1}s ({:.1} fps), avg {:.2} Mbps (target {:.2}, limit {:.2}), stepdowns={}",
+        enc_name,
+        preset.width,
+        preset.height,
+        preset.fps,
+        got,
+        total_secs,
+        got as f64 / total_secs,
+        bytes_total as f64 * 8.0 / total_secs / 1e6,
+        preset.bitrate as f64 / 1e6,
+        preset.bitrate as f64 * 1.15 / 1e6,
+        gov.stepdowns,
+    );
+    enc.shutdown();
+    unsafe { windows::Win32::Media::timeEndPeriod(1) };
     0
 }

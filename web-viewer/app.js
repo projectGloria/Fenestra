@@ -162,14 +162,19 @@
     if (!hasH264(msg.sdp)) return fail("The host did not offer H.264 video");
     if (!isRenegotiation || !pc || msg.from !== hostId) newPc();
     hostId = msg.from;
-    setStatus("Negotiating…");
+    if (pc.connectionState !== "connected") setStatus("Negotiating…");
     await pc.setRemoteDescription({ type: "offer", sdp: msg.sdp });
     preferH264();
     for (const c of pendingIce.splice(0)) await pc.addIceCandidate(c).catch(() => {});
     await pc.setLocalDescription(await pc.createAnswer());
-    if (!hasH264(pc.localDescription.sdp)) return fail("This browser cannot decode the host's H.264 profile");
+    // The answer goes back even without H.264 so the host can mark this viewer
+    // as refused; the room is never renegotiated down to a weaker profile.
     send({ type: "answer", target: hostId, sdp: pc.localDescription.sdp });
     diag.answersSent++;
+    if (!hasH264(pc.localDescription.sdp)) {
+      diag.refused = true;
+      return fail("This stream requires Chrome or Edge");
+    }
   }
 
   function preferH264() {

@@ -18,7 +18,7 @@ license = "MIT"
 
 [workspace.dependencies]
 # Pinned explicitly (spec §3.A): str0m has partial TWCC/simulcast support.
-str0m = "=0.26.0"
+str0m = { version = "=0.26.0", default-features = false }
 windows-core = "0.61"
 windows = { version = "0.61", features = [
     "Foundation",

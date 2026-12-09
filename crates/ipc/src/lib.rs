@@ -68,6 +68,11 @@ pub enum ToChild {
     Start(Start),
     /// End the session cleanly (child replies `ended` and exits).
     Stop,
+    /// Share: ICE-restart every peer now (test hook; restarts also happen
+    /// automatically on disconnect and on a primary-address change).
+    IceRestart,
+    /// Share: kick a viewer exactly as the session window's Kick button does (test hook).
+    Kick { peer_id: String },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
