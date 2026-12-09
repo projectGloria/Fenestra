@@ -214,3 +214,26 @@ Phase 2 passes every required check on both GPUs:
 - BT.709 studio colour exact through browser decode.
 
 It is blocked from a clean pass only by **D1** (idle after teardown), which needs a decision. D3 and D4 are recorded for later phases.
+
+## Resolution of open items (decided 2026-12-09)
+
+**D1 — resolved: sessions move into a child process; the idle gate is NOT amended.**
+
+- The native app is split into a pure-Win32 **launcher** (tray, settings, `host_token`, preset; never touches D3D11, WMF, WASAPI or str0m) and a per-Share/Watch **session child** that owns the signaling WebSocket, capture, D3D11, the HW MFT, str0m and the session window, and exits when the session ends (SPEC §3.E).
+- *Rationale:* the 52–86 MB left after teardown is driver and Media Foundation retention that cannot be reclaimed from inside the process; process exit does reclaim it. Chrome, Edge, Teams and Zoom use the same mitigation. The estimated 100–150 ms of extra start is dwarfed by ICE + DTLS setup. Side benefits: crash isolation for `DXGI_ERROR_DEVICE_REMOVED` and driver faults, a trivially provable zero-idle-wakeup launcher, and the winit-vs-Win32 question collapses (the launcher is pure Win32).
+- The idle gate (< 15 MB at clean startup and after any session ends) now applies to the launcher, and is verified in Phase 3.
+
+**Intel ceilings changed (SPEC §2.A):** per-session app-attributable < 50 MB on Intel (NVIDIA stays < 30 MB) and total < 200 MB on Intel (NVIDIA stays < 120 MB). Intel's higher number is structural: WGC capture buffers land in system RAM (~22 MB, D6) and count against PrivateUsage; on NVIDIA they live in VRAM. The Phase 2 Intel results (29.54 / 27.28 MB app-attributable, 152.81 / 129.12 MB total) pass with headroom under the new ceilings.
+
+**Dispositions of the other deviations:**
+
+| # | Disposition |
+|---|---|
+| D2 (48 fps WGC cap) | Fixed. Phase 3 verifies frame rate on a 144 Hz display with and without the minimum update interval. |
+| D3 (Intel colour not tagged) | Phase 3 adds SPS VUI tagging (BT.709 primaries/transfer/matrix, `video_full_range_flag = 0`) in the SPS/PPS prepend path; NVIDIA's correctly tagged SPS passes through. Verified in Edge; Chrome untested. |
+| D4 (Intel CBR overshoot) | Phase 3, not Phase 4: measure emitted bitrate over a 60 s full-motion clip on both GPUs. If Intel stays > 15 % over target for > 5 s, cut fps or resolution until the emitted rate is under target × 1.15. Intel treats bitrate as advisory. |
+| D5 (shared preflight/live encoder) | Kept merged. With the child model it no longer touches the launcher gate, and it saves Intel headroom. |
+| D6 (Intel headroom) | Resolved by the < 50 MB Intel app-attributable gate. |
+| D7 (1 ms timer while streaming) | Kept. The launcher must never set it. |
+| D8 (NVIDIA rejects BPictureCount) | Bitstream verification kept. |
+| Interim low NVIDIA bitrate | Before Phase 3 closes: 60 s controlled full-motion clip on both GPUs with bitrate adherence recorded. If blockiness recurs on known-good content, escalate before closing Phase 3. |

@@ -26,19 +26,21 @@
 
 **RAM (PrivateUsage Proxy):**
 
-- **Idle (hard gate):** total PrivateUsage under 15 MB at clean startup and after full stream teardown.
-- **Active, app-attributable (regression gate):** under 30 MB, where *app-attributable* = steady-state PrivateUsage (after 30 s of 1080p60 encode) minus the *warm baseline* PrivateUsage measured after the D3D11 device, the selected hardware H.264 MFT, and the WGC frame pool have been created but before any frame flows. This is the number that moves if frames, SDP, or str0m buffers leak.
-- **Active, total ceiling (stated, not hidden):** total PrivateUsage under 120 MB on the reference configuration (NVIDIA GeForce RTX 3060 Laptop) and under 170 MB on the secondary supported configuration (Intel UHD, Tiger Lake iGPU). Roughly 80 MB of the total is committed by the GPU vendor's user-mode driver and Media Foundation the moment a device and hardware encoder exist (Phase 0, `docs/PHASE0_REPORT.md`), and is outside application control.
-- **VRAM:** GPU memory is budgeted and reported separately and is excluded from PrivateUsage by definition.
-- *Rationale:* this refines the original single "< 30 MB active" figure rather than retreating from it: ~108 MB total on the reference configuration still compares favourably with the 300–500 MB typical of Electron-based sharing tools, while the app-attributable gate preserves a tight regression signal.
+- **Process model:** RAM is gated per process. The native app is a long-lived **launcher** plus one short-lived **session child** per Share or Watch (§3.E). GPU-driver and Media Foundation state that stays committed after release (52–86 MB, Phase 2 deviation D1) is reclaimed only by process exit, so it is confined to the child.
+- **Idle (launcher process, hard gate):** < 15 MB total PrivateUsage, at clean startup and after any session ends. The launcher never allocates GPU, media or WebRTC state.
+- **Per-session process, app-attributable (regression gate):** app-attributable = steady-state PrivateUsage (after 30 s of 1080p60 encode) minus the *warm baseline* (PrivateUsage after the D3D11 device, the selected hardware H.264 MFT and the WGC frame pool exist, before any frame flows; the Phase 0 method). Gated at < 30 MB on the NVIDIA reference configuration and < 50 MB on Intel. Intel's higher number is structural: WGC delivers capture buffers into system RAM (~22 MB), which counts against PrivateUsage; on NVIDIA they live in VRAM.
+- **Per-session process, total streaming ceiling (stated, not hidden):** < 120 MB on NVIDIA GeForce RTX 3060 Laptop; < 200 MB on Intel UHD (Tiger Lake iGPU). Roughly 80 MB of the total is committed by the GPU vendor's user-mode driver and Media Foundation the moment a device and hardware encoder exist (`docs/PHASE0_REPORT.md`), outside application control.
+- **No-growth checks:** the launcher stays within 1 MB of its post-startup baseline across 12 back-to-back sessions; each session child shows no PrivateUsage growth across a 30-minute run.
+- **VRAM:** GPU memory is budgeted and reported separately and is not counted in PrivateUsage.
+- *Rationale:* this refines the original single "< 30 MB active" figure rather than retreating from it: ~110 MB total on the reference configuration still compares favourably with the 300–500 MB typical of Electron-based sharing tools, the app-attributable gate keeps a tight regression signal, and the idle gate is met literally by the process the user leaves running.
 - **Strict Lazy Initialization:** D3D11 devices, WMF transforms, WASAPI clients, and WebRTC sessions must NOT be allocated until streaming or viewing begins, and must be released cleanly on stop.
-- **Measurement Method & Fallback:** Measure via GetProcessMemoryInfo (reporting PrivateUsage as the working-set proxy). Measure idle RAM both at clean startup and after full stream teardown and compare it to the 15 MB gate on every configuration. Measure the warm baseline, then active RAM after 30 s of steady-state streaming; compare the app-attributable delta to the 30 MB gate on every configuration, and compare total active PrivateUsage only to the ceiling of the configuration it was measured on (NVIDIA numbers are verified only on NVIDIA hardware, Intel numbers only on Intel hardware). Record VRAM per configuration alongside. If idle RAM under 15 MB proves unachievable with winit, fall back to a pure Win32 message loop.
+- **Measurement Method:** Measure via GetProcessMemoryInfo (PrivateUsage as the working-set proxy). Measure the launcher at clean startup and after every session ends against the 15 MB gate. In the session child, measure the warm baseline, then steady state after 30 s of streaming; compare the app-attributable delta and the total only against the gates of the configuration they were measured on (NVIDIA numbers on NVIDIA hardware, Intel numbers on Intel hardware). Record VRAM per configuration alongside.
 
 **CPU:**
 
 - Under 3% total process CPU (normalized across cores) for 1 viewer at 1080p60 on hardware encode/decode. CPU scales sub-linearly for shared encoding and linearly per viewer for per-peer transport (SRTP encryption and RTP packetization).
 - **Measurement Method:** Measure the Host encode process and Native Viewer decode process separately via GetProcessTimes delta / wallclock after 30 s warmup on active motion content (e.g., 60 fps video playback or scrolling high-contrast text).
-- **Idle Wakeups:** Zero idle wakeups when not actively streaming or receiving, verified in Phase 5 via ETW / Windows Performance Analyzer (xperf Power provider).
+- **Idle Wakeups:** Zero idle wakeups in the launcher when no session is running, verified via ETW / Windows Performance Analyzer (xperf Power provider). The launcher never raises the timer resolution; the session child raises it to 1 ms only while streaming.
 
 ### B. Windows OS Minimums & Fallbacks
 
@@ -51,7 +53,7 @@
 ### C. Native UI & Privacy Constraints
 
 - **Frameless Window:** No default Windows title bar and no default OS scrollbars. Implement custom minimal window controls (drag region, minimize, close).
-- **Lightweight Native Stack:** Use winit (or pure Win32 if needed for the 15 MB idle RAM budget) + minimal Direct2D/wgpu. Do NOT use Electron, Chromium, or heavy webview runtimes.
+- **Lightweight Native Stack:** The launcher is pure Win32 (blocking GetMessage loop). The session child's frameless window uses Win32 + minimal Direct2D/D3D11. Do NOT use Electron, Chromium, or heavy webview runtimes.
 - **Custom Window Picker:** Enumerate windows via EnumWindows and create capture items directly with IGraphicsCaptureItemInterop::CreateForWindow(HWND) rather than the OS GraphicsCapturePicker, preserving the frameless UI.
 - **Host Privacy Controls:** Display a live viewer list/count indicator (driven by host-side signaling and peer state) and provide a one-click Kick button for any connected viewer.
 
@@ -107,7 +109,7 @@
 
 **Signaling Lifetime & P2P Control Channel:**
 
-- **Signaling WebSocket Lifetime:** Keep the Host's signaling WebSocket open for the lifetime of the sharing session (leveraging Cloudflare Durable Object WebSocket Hibernation so idle rooms incur near-zero overhead). This guarantees support for late-joining viewers, live room-state updates, and ICE restart (renegotiate) on network changes. Viewers keep their signaling WebSocket hibernated or reconnect on network change for ICE restart.
+- **Signaling WebSocket Lifetime:** Keep the Host's signaling WebSocket open for the lifetime of the sharing session (it is owned by the session child process, §3.E) (leveraging Cloudflare Durable Object WebSocket Hibernation so idle rooms incur near-zero overhead). This guarantees support for late-joining viewers, live room-state updates, and ICE restart (renegotiate) on network changes. Viewers keep their signaling WebSocket hibernated or reconnect on network change for ICE restart.
 - **P2P Control DataChannel:** Open a reliable WebRTC SCTP DataChannel ("control") alongside media for low-latency peer control events (kick notifications with reason, host paused/minimized banners). Kicking a viewer sends {"type": "kicked", "reason": "..."} over the control DataChannel, then closes that peer's RTCPeerConnection and notifies the room.
 - **NAT Traversal Scope (v1):** Use public STUN servers (stun:stun.l.google.com:19302, stun:stun.cloudflare.com:3478). v1 is LAN and consumer-NAT P2P only (target >=85% connection success across standard consumer NAT test pairs); symmetric NAT / CGNAT users receive a clear connection-failed message. Provide a clean config hook to plug in self-hosted TURN credentials in a future version.
 
@@ -161,6 +163,14 @@
 - Reads room code from URL hash (https://domain.tld/#x7k9p2) and displays a clean "Join Stream" button (satisfies browser autoplay-with-audio policies).
 - Uses native RTCPeerConnection over HTTPS, verifies H.264 negotiation, handles the "control" DataChannel (for kick/pause banners), attaches MediaStream to a video element (autoplay, playsinline), and provides volume, fullscreen, connection status, and a live stats overlay (RTT, bitrate, FPS, packet loss via getStats()).
 
+### E. Native Process Architecture (Launcher + Per-Session Child)
+
+- **Launcher** (`fenestra.exe`, entry point): pure Win32 with a blocking GetMessage loop. Owns the tray icon, settings, preset selection and the `host_token` of the current room. NEVER loads D3D11, WMF, WASAPI or str0m. Spawns a session child on Share or Watch, hides its own UI while the child runs, and re-shows it when the child exits. On abnormal child exit it reports "session ended unexpectedly" and returns to idle. It displays the room code the child reports once, and stores the `host_token` so the next session re-authenticates as host of the same room.
+- **Session child** (`fenestra-session.exe`, one per Share or Watch; exits on stop or error): owns everything session-scoped: the signaling WebSocket, WGC capture, the D3D11 device, the hardware MFT, str0m and all peers, the control DataChannel, and the frameless session window (host picker / viewer list / kick, or the viewer window). The signaling WebSocket lives exactly as long as the child: "open for the lifetime of the sharing session" is literally the child's lifetime. There is no persistent WebSocket across child restarts; a new session re-joins as host with the stored `host_token`.
+- **Host session lifecycle:** Share → launcher spawns child with the share target, preset, `peer_id` and stored `host_token` (if any) → child connects signaling (`create`, or `join` as host) → reports `room` to the launcher → streams → Stop / window closed / error → child exits, reclaiming all driver and media memory.
+- **Viewer session lifecycle:** Watch → launcher spawns child with the room code → child joins as viewer, receives, decodes and presents → exits on leave, kick or error.
+- **IPC:** the launcher-to-child protocol is defined in `docs/IPC.md` (added with the process-split scaffolding).
+
 ## 4. Repository Structure
 
 - /
@@ -170,7 +180,7 @@
 - │   ├── core-capture/           # WGC monitor/window capture, frame pacer, D3D11 VideoProcessor (BGRA->NV12, resize/letterbox)
 - │   ├── core-media/             # WMF H.264 HW encode/decode (D3D11), RTP packetizer/depacketizer, WASAPI process-tree audio, resampler, Opus
 - │   ├── core-rtc/               # str0m WebRTC session manager, multi-peer fan-out, PLI/FIR coalescing, RTCP SR, control DataChannel, signaling client
-- │   └── app-desktop/            # Frameless native Windows UI (Host + Viewer modes, EnumWindows picker, viewer list/kick, waitable DXGI swapchain)
+- │   └── app-desktop/            # fenestra.exe launcher (pure Win32: tray, settings, host_token) + fenestra-session.exe child (frameless Host/Viewer window, EnumWindows picker, viewer list/kick, waitable DXGI swapchain)
 - ├── signaling-worker/           # Cloudflare Worker + Durable Object (wrangler.toml, src/index.ts, tests/)
 - └── web-viewer/                 # Static HTML/JS/CSS viewer (HTTPS-ready)
 
@@ -196,7 +206,7 @@
 **Phase 3 — str0m Host -> Browser Web Viewer:**
 
 - Wire H.264 RTP packetization into core-rtc (str0m), connect to the persistent hibernated signaling WS, enforce the H.264 SDP policy, open the "control" SCTP DataChannel, and implement PLI/FIR coalescing + periodic IDR.
-- **Verify:** Native .exe streams a selected app window at 1080p60 to Chrome and Firefox tabs with under 50 ms LAN latency (measured via QPC overlay / 240 fps camera), clean late-joiner IDR recovery (< 500 ms), ICE restart over the live signaling WS, working kick notifications over the control DataChannel, and >=85% connection success across consumer NAT test pairs.
+- **Verify:** Native .exe streams a selected app window at 1080p60 to Chrome and Firefox tabs with under 50 ms LAN latency (measured via QPC overlay / 240 fps camera), clean late-joiner IDR recovery (< 500 ms), ICE restart over the live signaling WS, working kick notifications over the control DataChannel, and >=85% connection success across consumer NAT test pairs. Also verify: launcher idle < 15 MB after session teardown; per-session child app-attributable < 30 MB NVIDIA / < 50 MB Intel and total < 120 MB NVIDIA / < 200 MB Intel; controlled-motion bitrate adherence over 60 s on both GPUs (if Intel stays > 15 % over target for > 5 s, the host cuts fps or resolution until the emitted rate is under target × 1.15); SPS VUI colour tagging present on Intel streams (read back in Edge); frame rate holds on a 144 Hz display with and without the minimum update interval; zero idle wakeups in the launcher (ETW / WPA); 12 back-to-back sessions leave the launcher within 1 MB of its post-startup baseline.
 
 **Phase 4 — Per-App Audio (WASAPI Process Tree + Resampler + Opus):**
 
@@ -206,7 +216,7 @@
 **Phase 5 — Native Viewer & Frameless Desktop UI (app-desktop):**
 
 - Implement H.264 RTP depacketizer/AU assembly, low-latency jitter buffer with active PLI/FIR sending, WMF D3D11 hardware decoder, NV12 -> BGRA blit to a waitable DXGI swapchain (MaximumFrameLatency = 1), Opus decoder + WASAPI playback with RTCP SR A/V sync, and the frameless UI (EnumWindows picker, room code copy, LAN/WAN preset toggle, viewer list + kick, Viewer mode).
-- **Verify:** .exe -> .exe and .exe -> Browser run simultaneously (multi-peer fan-out), meeting the RAM targets of §2.A via GetProcessMemoryInfo PrivateUsage (< 15 MB idle at startup & post-teardown; < 30 MB app-attributable active; total under the ceiling of the configuration under test), separate host/viewer CPU targets, and zero idle wakeups (verified via ETW / WPA).
+- **Verify:** .exe -> .exe and .exe -> Browser run simultaneously (multi-peer fan-out), meeting the RAM targets of §2.A via GetProcessMemoryInfo PrivateUsage, checked separately: (1) launcher idle < 15 MB at startup and after every session ends; (2) per-session child app-attributable < 30 MB on NVIDIA / < 50 MB on Intel and total < 120 MB on NVIDIA / < 200 MB on Intel, each on its own configuration. Also separate host/viewer CPU targets, and zero idle wakeups in the launcher (verified via ETW / WPA).
 
 ## 6. Testing & Verification Strategy
 
