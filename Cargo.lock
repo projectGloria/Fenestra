@@ -9,14 +9,33 @@ version = "0.1.0"
 [[package]]
 name = "core-capture"
 version = "0.1.0"
+dependencies = [
+ "windows",
+ "windows-core",
+]
 
 [[package]]
 name = "core-media"
 version = "0.1.0"
+dependencies = [
+ "core-capture",
+ "windows",
+ "windows-core",
+]
 
 [[package]]
 name = "core-rtc"
 version = "0.1.0"
+
+[[package]]
+name = "phase2-verify"
+version = "0.1.0"
+dependencies = [
+ "core-capture",
+ "core-media",
+ "windows",
+ "windows-core",
+]
 
 [[package]]
 name = "proc-macro2"

@@ -1,0 +1,27 @@
+<!doctype html>
+<!-- Full-screen, full-frame motion at display refresh (rAF): worst-case
+     content for the capture/encode CPU and RAM measurements. -->
+<html><head><style>html,body{margin:0;background:#000;overflow:hidden}canvas{display:block}</style></head>
+<body><canvas id=c></canvas><script>
+const c = document.getElementById("c"), g = c.getContext("2d");
+let n = 0, last = performance.now(), fps = 0, frames = 0;
+function resize() { c.width = innerWidth; c.height = innerHeight; }
+addEventListener("resize", resize); resize();
+function tick(t) {
+  const W = c.width, H = c.height;
+  const grad = g.createLinearGradient((n * 7) % W, 0, W - (n * 5) % W, H);
+  grad.addColorStop(0, `hsl(${n % 360},70%,40%)`);
+  grad.addColorStop(1, `hsl(${(n * 3 + 180) % 360},70%,55%)`);
+  g.fillStyle = grad; g.fillRect(0, 0, W, H);
+  for (let i = 0; i < 60; i++) {
+    const x = (Math.sin(n * 0.03 + i) * 0.5 + 0.5) * (W - 120), y = ((n * (2 + i % 7) + i * 97) % (H + 120)) - 120;
+    g.fillStyle = `hsl(${(i * 37 + n) % 360},80%,${30 + i % 50}%)`; g.fillRect(x, y, 120, 120);
+  }
+  g.fillStyle = "#fff"; g.font = "bold 160px monospace"; g.fillText(String(n).padStart(6, "0"), 80, H / 2);
+  g.font = "32px monospace"; g.fillText(`${fps.toFixed(1)} fps`, 80, H / 2 + 60);
+  n++; frames++;
+  if (t - last >= 1000) { fps = frames * 1000 / (t - last); frames = 0; last = t; document.title = `motion ${fps.toFixed(0)}`; }
+  requestAnimationFrame(tick);
+}
+requestAnimationFrame(tick);
+</script></body></html>

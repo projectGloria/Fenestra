@@ -6,6 +6,7 @@ members = [
     "crates/core-rtc",
     "crates/app-desktop",
     "spikes/phase0",
+    "tools/phase2-verify",
 ]
 
 [workspace.package]

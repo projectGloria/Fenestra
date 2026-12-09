@@ -1,0 +1,12 @@
+[package]
+name = "phase2-verify"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+core-capture.workspace = true
+core-media.workspace = true
+windows.workspace = true
+windows-core.workspace = true

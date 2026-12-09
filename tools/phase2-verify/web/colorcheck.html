@@ -1,0 +1,41 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>fenestra colour check</title>
+<canvas id="c"></canvas>
+<script>
+// Decodes the colour-bar stream with WebCodecs (the browser's own H.264
+// decoder and YUV->RGB path), draws the last frame to a 2D canvas and
+// samples the middle of every bar. Posts the result to /result.
+(async () => {
+  const post = r => fetch("/result", { method: "POST", body: JSON.stringify(r) });
+  try {
+    const idx = await (await fetch("/index.json")).json();
+    const bs = new Uint8Array(await (await fetch("/stream.h264")).arrayBuffer());
+    const frames = []; // only the latest frame is kept open: decoders have a small output pool
+    const dec = new VideoDecoder({ output: f => { if (frames.length) frames[frames.length - 1].close(); frames.push(f); }, error: e => post({ error: String(e) }) });
+    const config = { codec: "avc1.42e02a", codedWidth: idx.width, codedHeight: idx.height, optimizeForLatency: true };
+    const support = await VideoDecoder.isConfigSupported(config);
+    dec.configure(config);
+    setTimeout(() => post({ error: `stuck: decoded ${frames.length}, state ${dec.state}, queue ${dec.decodeQueueSize}, supported ${support.supported}` }), 15000);
+    idx.aus.forEach(([off, len, key], i) =>
+      dec.decode(new EncodedVideoChunk({ type: key ? "key" : "delta", timestamp: i * 33333, data: bs.subarray(off, off + len) })));
+    await dec.flush();
+    const f = frames[frames.length - 1];
+    const cs = f.colorSpace.toJSON ? f.colorSpace.toJSON() : { ...f.colorSpace };
+    const c = document.getElementById("c");
+    c.width = f.displayWidth; c.height = f.displayHeight;
+    const g = c.getContext("2d", { colorSpace: "srgb", willReadFrequently: true });
+    g.drawImage(f, 0, 0);
+    const barW = Math.floor(c.width / idx.bars.length);
+    const bars = idx.bars.map(([name, r, gg, b], i) => {
+      const x0 = i * barW + barW / 4, d = g.getImageData(x0, c.height / 4, barW / 2, c.height / 2).data;
+      const s = [0, 0, 0];
+      for (let p = 0; p < d.length; p += 4) { s[0] += d[p]; s[1] += d[p + 1]; s[2] += d[p + 2]; }
+      const n = d.length / 4, got = s.map(v => Math.round(v / n));
+      return { name, expected: [r, gg, b], got, maxErr: Math.max(...got.map((v, k) => Math.abs(v - [r, gg, b][k]))) };
+    });
+    f.close();
+    post({ ua: navigator.userAgent, hwSupport: support.supported, decoded: frames.length, colorSpace: cs, bars });
+  } catch (e) { post({ error: String(e && e.stack || e) }); }
+})();
+</script>
