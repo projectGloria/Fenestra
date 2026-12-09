@@ -1,0 +1,30 @@
+:root { color-scheme: dark; --fg: #e8eaed; --dim: #9aa0a6; --accent: #4f8cff; --bad: #ff6b6b; --bg: #0b0c0e; }
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); font: 14px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; }
+#stage { position: relative; width: 100%; height: 100%; overflow: hidden; }
+video { width: 100%; height: 100%; object-fit: contain; background: #000; display: block; }
+
+.card { position: absolute; inset: 0; margin: auto; width: min(340px, 90vw); height: fit-content; padding: 28px; text-align: center;
+  background: #16181c; border: 1px solid #2a2d33; border-radius: 14px; }
+.card h1 { margin: 0 0 6px; font-size: 22px; font-weight: 600; letter-spacing: .02em; }
+.card p { margin: 0 0 18px; color: var(--dim); }
+#code-input { width: 100%; margin-bottom: 12px; padding: 10px; text-align: center; font: 600 20px ui-monospace, Consolas, monospace; letter-spacing: .3em;
+  text-transform: lowercase; color: var(--fg); background: #0f1114; border: 1px solid #2a2d33; border-radius: 8px; }
+button { font: inherit; color: var(--fg); background: #24272d; border: 1px solid #353941; border-radius: 8px; padding: 7px 12px; cursor: pointer; }
+button:hover:not(:disabled) { background: #2d3138; }
+button:disabled { opacity: .45; cursor: default; }
+#join { width: 100%; padding: 11px; font-weight: 600; background: var(--accent); border-color: var(--accent); }
+#join:hover:not(:disabled) { background: #6a9dff; }
+
+#status { position: absolute; top: 12px; left: 12px; padding: 4px 10px; border-radius: 999px; font-size: 12px; background: #000a; color: var(--dim); }
+#status.ok { color: #7ee2a8; } #status.bad { color: var(--bad); }
+#banner { position: absolute; top: 12px; left: 50%; transform: translateX(-50%); padding: 8px 16px; border-radius: 8px; background: #000c; border: 1px solid #353941; }
+#banner.bad { border-color: var(--bad); color: var(--bad); }
+#stats { position: absolute; top: 44px; left: 12px; margin: 0; padding: 8px 10px; border-radius: 8px; background: #000b; font: 12px/1.5 ui-monospace, Consolas, monospace; }
+
+#controls { position: absolute; left: 50%; bottom: 14px; transform: translateX(-50%); display: flex; gap: 8px; align-items: center; padding: 8px;
+  border-radius: 12px; background: #000a; opacity: .15; transition: opacity .2s; }
+#stage:hover #controls, #controls:focus-within { opacity: 1; }
+.vol { display: flex; gap: 6px; align-items: center; padding: 0 6px; }
+.vol input { width: 90px; accent-color: var(--accent); }
+[hidden] { display: none !important; }

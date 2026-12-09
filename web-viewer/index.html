@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- Deployment config: the Worker's WebSocket endpoint (room code is appended). -->
+<meta name="fenestra-signaling" content="wss://signal.example.com/room/">
+<!-- Optional JSON array of extra RTCIceServer entries (e.g. self-hosted TURN). -->
+<meta name="fenestra-ice-servers" content="[]">
+<title>Fenestra Viewer</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main id="stage">
+  <video id="video" autoplay playsinline></video>
+
+  <section id="lobby" class="card">
+    <h1>Fenestra</h1>
+    <p id="room-label">No room code in the link.</p>
+    <form id="code-form">
+      <input id="code-input" maxlength="6" placeholder="room code" autocomplete="off" spellcheck="false" aria-label="Room code">
+    </form>
+    <button id="join" type="button" disabled>Join Stream</button>
+  </section>
+
+  <div id="banner" hidden></div>
+
+  <div id="status" role="status" aria-live="polite">Idle</div>
+
+  <pre id="stats" hidden></pre>
+
+  <nav id="controls" hidden>
+    <label class="vol">🔊 <input id="volume" type="range" min="0" max="1" step="0.05" value="1" aria-label="Volume"></label>
+    <button id="mute" type="button">Mute</button>
+    <button id="stats-btn" type="button">Stats</button>
+    <button id="fullscreen" type="button">Fullscreen</button>
+    <button id="leave" type="button">Leave</button>
+  </nav>
+</main>
+<script src="app.js"></script>
+</body>
+</html>

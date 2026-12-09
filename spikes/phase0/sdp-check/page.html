@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Fenestra SDP check</title></head>
+<body><pre id="out">running…</pre>
+<script>
+// Phase 0: does this browser accept an H.264-only answer at each of the
+// host's profile-level-ids (CB 4.2 -> High 4.2 -> Main 4.2)?
+const TARGETS = [["ConstrainedBaseline", "42e02a", /^42e0/], ["High", "64002a", /^6400/], ["Main", "4d002a", /^4d00/]];
+
+function h264Payloads(sdp) {
+  const out = [];
+  for (const m of sdp.matchAll(/a=rtpmap:(\d+) H264\/90000/g)) {
+    const pt = m[1];
+    const fmtp = (sdp.match(new RegExp(`a=fmtp:${pt} (.*)`)) || [])[1] || "";
+    const plid = (fmtp.match(/profile-level-id=([0-9a-fA-F]{6})/) || [])[1] || "";
+    const pm = (fmtp.match(/packetization-mode=(\d)/) || [])[1] || "0";
+    out.push({ pt, plid: plid.toLowerCase(), pm, fmtp });
+  }
+  return out;
+}
+
+// Keep only one payload type in the video m-section and rewrite its fmtp.
+function restrictTo(sdp, pt, fmtp) {
+  const lines = sdp.split("\r\n");
+  const out = [];
+  for (const l of lines) {
+    if (l.startsWith("m=video")) {
+      const parts = l.split(" ");
+      out.push(parts.slice(0, 3).join(" ") + " " + pt);
+      continue;
+    }
+    const m = l.match(/^a=(rtpmap|fmtp|rtcp-fb):(\d+)/);
+    if (m && m[2] !== pt) continue;
+    if (m && m[1] === "fmtp") { out.push(`a=fmtp:${pt} ${fmtp}`); continue; }
+    out.push(l);
+  }
+  return out.join("\r\n");
+}
+
+async function check([name, plid, family]) {
+  const viewer = new RTCPeerConnection();
+  viewer.addTransceiver("video", { direction: "recvonly" });
+  const offer = await viewer.createOffer();
+  await viewer.setLocalDescription(offer);
+  const cand = h264Payloads(offer.sdp).find(p => family.test(p.plid) && p.pm === "1");
+  if (!cand) { viewer.close(); return { name, plid, accepted: false, reason: "browser did not offer this H.264 profile family with packetization-mode=1" }; }
+  // Stand-in host: answers with a real track, then we enforce H.264-only + our fmtp.
+  const host = new RTCPeerConnection();
+  const canvas = document.createElement("canvas"); canvas.width = 64; canvas.height = 64;
+  canvas.getContext("2d").fillRect(0, 0, 8, 8);
+  const track = canvas.captureStream(30).getVideoTracks()[0];
+  await host.setRemoteDescription(offer);
+  host.getTransceivers()[0].sender.replaceTrack(track);
+  host.getTransceivers()[0].direction = "sendonly";
+  const answer = await host.createAnswer();
+  await host.setLocalDescription(answer);
+  const fmtp = `level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=${plid}`;
+  const munged = restrictTo(answer.sdp, cand.pt, fmtp);
+  try {
+    await viewer.setRemoteDescription({ type: "answer", sdp: munged });
+    const rx = viewer.getTransceivers()[0].receiver.getParameters().codecs.map(c => `${c.mimeType} ${c.sdpFmtpLine || ""}`);
+    return { name, plid, accepted: true, matched_offer_plid: cand.plid, negotiated: rx };
+  } catch (e) {
+    return { name, plid, accepted: false, reason: String(e) };
+  } finally { viewer.close(); host.close(); track.stop(); }
+}
+
+(async () => {
+  const caps = (RTCRtpReceiver.getCapabilities("video")?.codecs || [])
+    .filter(c => /h264/i.test(c.mimeType)).map(c => c.sdpFmtpLine);
+  const results = [];
+  for (const t of TARGETS) {
+    try { results.push(await check(t)); } catch (e) { results.push({ name: t[0], accepted: false, reason: String(e) }); }
+  }
+  const report = { ua: navigator.userAgent, h264_receive_caps: caps, results };
+  document.getElementById("out").textContent = JSON.stringify(report, null, 2);
+  try { await fetch("/result", { method: "POST", body: JSON.stringify(report) }); } catch {}
+})();
+</script></body></html>

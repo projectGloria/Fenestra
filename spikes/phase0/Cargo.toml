@@ -1,0 +1,11 @@
+[package]
+name = "spike-phase0"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+core-media.workspace = true
+windows.workspace = true
+windows-core.workspace = true

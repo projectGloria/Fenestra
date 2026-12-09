@@ -1,0 +1,25 @@
+name = "fenestra-signaling"
+main = "src/index.ts"
+compatibility_date = "2026-11-01"
+
+[[durable_objects.bindings]]
+name = "ROOMS"
+class_name = "Room"
+
+[[durable_objects.bindings]]
+name = "LIMITER"
+class_name = "RateLimiter"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Room", "RateLimiter"]
+
+[vars]
+# Comma-separated exact-match HTTPS origins of the hosted web viewer.
+# Requests WITHOUT an Origin header (the native .exe) are always allowed.
+ALLOWED_ORIGINS = "https://fenestra.example.pages.dev"
+MAX_VIEWERS = "5"
+ROOM_TTL_SECONDS = "86400"
+CONNECT_LIMIT_PER_MIN = "30"
+MSG_BURST = "120"
+MSG_PER_SEC = "40"
