@@ -54,6 +54,12 @@ On relayed messages the server replaces `target` with the sender's `from`.
   - The per-socket token bucket is `MSG_BURST` (120) at `MSG_PER_SEC` (40). Messages over the budget are dropped with `rate_limited`, and a sustained flood closes the socket with 4029.
 - **Origin policy:** an `Origin` header must exactly match an entry in `ALLOWED_ORIGINS`, otherwise the server returns HTTP 403. A request with no `Origin` (the native client) is allowed.
 
+## Security properties
+
+- **Signaling-URL override is local-only.** The web viewer honours its `?signal=<url>` override only when the page itself is served from `localhost`, `127.0.0.1` or `[::1]` (development and automated tests). On any deployed origin the signaling endpoint comes only from the `fenestra-signaling` meta tag, so a crafted share link cannot point viewers at a rogue signaling server. Do not relax this.
+- The host token is 256 bits of CSPRNG output; only its SHA-256 is stored, and it is compared in constant time.
+- Viewers never receive peer lists, and they can signal only the host.
+
 ## Close codes
 
 | Code | Meaning | Client should reconnect? |

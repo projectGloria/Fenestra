@@ -85,6 +85,14 @@ Process loopback rejects `GetMixFormat`, so a fixed 48 kHz s16 stereo format wit
 
 3. **Firefox is CB-only** (see §5). This affects the order of the fallback chain and the UI messaging.
 
+### Resolution of deviation 1 (decided 2026-12-09)
+
+The single "< 30 MB active" target is replaced with a two-tier metric (`docs/SPEC.md` §2.A):
+
+1. **Idle:** total PrivateUsage < 15 MB at clean startup and after teardown. Measured 1.5 MB; this stays a hard gate.
+2. **Active, app-attributable:** < 30 MB, defined as steady-state PrivateUsage after 30 s of 1080p60 encode, minus the warm baseline. The warm baseline is measured after the device, the MFT and the WGC frame pool exist but before frames flow. This is the regression gate.
+3. **Active, total ceiling:** < 120 MB on the NVIDIA RTX 3060 Laptop reference configuration and < 170 MB on Intel UHD. Each configuration is checked only against its own ceiling. VRAM is reported separately and excluded from PrivateUsage.
+
 ## Verdict
 
 Phase 0 passes on all functional checks: hardware MFT and profile chain, zero B-frames, CAVLC on CB, zero-copy NV12 input, borderless WGC, HWND capture, process-tree audio isolation, and SDP acceptance. The only open item is the RAM target definition in deviation 1, which needs a decision before Phase 5 verification.

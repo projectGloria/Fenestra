@@ -26,9 +26,13 @@
 
 **RAM (PrivateUsage Proxy):**
 
-- Under 30 MB active; under 15 MB idle.
+- **Idle (hard gate):** total PrivateUsage under 15 MB at clean startup and after full stream teardown.
+- **Active, app-attributable (regression gate):** under 30 MB, where *app-attributable* = steady-state PrivateUsage (after 30 s of 1080p60 encode) minus the *warm baseline* PrivateUsage measured after the D3D11 device, the selected hardware H.264 MFT, and the WGC frame pool have been created but before any frame flows. This is the number that moves if frames, SDP, or str0m buffers leak.
+- **Active, total ceiling (stated, not hidden):** total PrivateUsage under 120 MB on the reference configuration (NVIDIA GeForce RTX 3060 Laptop) and under 170 MB on the secondary supported configuration (Intel UHD, Tiger Lake iGPU). Roughly 80 MB of the total is committed by the GPU vendor's user-mode driver and Media Foundation the moment a device and hardware encoder exist (Phase 0, `docs/PHASE0_REPORT.md`), and is outside application control.
+- **VRAM:** GPU memory is budgeted and reported separately and is excluded from PrivateUsage by definition.
+- *Rationale:* this refines the original single "< 30 MB active" figure rather than retreating from it: ~108 MB total on the reference configuration still compares favourably with the 300–500 MB typical of Electron-based sharing tools, while the app-attributable gate preserves a tight regression signal.
 - **Strict Lazy Initialization:** D3D11 devices, WMF transforms, WASAPI clients, and WebRTC sessions must NOT be allocated until streaming or viewing begins, and must be released cleanly on stop.
-- **Measurement Method & Fallback:** Measure via GetProcessMemoryInfo (reporting PrivateUsage as the working-set proxy). Measure active RAM after 30 s of steady-state streaming, and measure idle RAM both at clean startup and after full stream teardown. If idle RAM under 15 MB proves unachievable with winit, fall back to a pure Win32 message loop.
+- **Measurement Method & Fallback:** Measure via GetProcessMemoryInfo (reporting PrivateUsage as the working-set proxy). Measure idle RAM both at clean startup and after full stream teardown and compare it to the 15 MB gate on every configuration. Measure the warm baseline, then active RAM after 30 s of steady-state streaming; compare the app-attributable delta to the 30 MB gate on every configuration, and compare total active PrivateUsage only to the ceiling of the configuration it was measured on (NVIDIA numbers are verified only on NVIDIA hardware, Intel numbers only on Intel hardware). Record VRAM per configuration alongside. If idle RAM under 15 MB proves unachievable with winit, fall back to a pure Win32 message loop.
 
 **CPU:**
 
@@ -82,6 +86,7 @@
 - **Tertiary Fallback:** Main Profile, Level 4.2 (profile-level-id=4d002a) with strictly 0 B-frames (covers MFTs that expose Main but neither Baseline nor High).
 - In Phase 0, parse actual emitted SPS and slice headers rather than blindly trusting MFT attributes.
 - Enforce H.264 in SDP negotiation (prevent accidental fallback to VP8/VP9/AV1) and cleanly reject incompatible browsers.
+- **Firefox profile constraint (Phase 0 finding):** Firefox offers only Constrained Baseline / Baseline H.264. Because the host uses single-encode fan-out, a Firefox viewer cannot join a room that is encoding High or Main. Correct behaviour: refuse that viewer with a clear message ("this stream requires Chrome or Edge"); do NOT renegotiate the whole room down to Constrained Baseline. Constrained Baseline remains the default preset, and the web viewer's error UI must show this message.
 - Convert WMF Annex-B output into WebRTC H.264 RTP payloads (Single NAL / STAP-A / FU-A).
 - Prepend SPS and PPS NAL units before every IDR keyframe.
 - **Keyframe Recovery:** Combine (a) on-demand IDR triggered by WebRTC PLI/FIR or late-joining peers, (b) PLI/FIR coalescing (max 1 forced IDR per 500 ms), and (c) a periodic IDR safety net (configurable, default every 3–5 s) plus a per-peer keyframe-age watchdog so packet loss can never cause an indefinite freeze.
@@ -128,12 +133,12 @@
 
 **Security & Lifecycle Hygiene:**
 
-- Enforce a 24-hour inactivity TTL and configurable max peer cap (default 5 viewers).
+- Enforce a 24-hour inactivity TTL and configurable max peer cap (default 5 viewers). The TTL clock starts when the host disconnects (not at room creation), so a session longer than 24 h with the host connected is never cut off.
 - Enforce strict JSON schema validation, basic per-IP rate limiting, and WebSocket heartbeats/hibernation.
 - **Origin Policy:** Enforce an HTTPS Origin allowlist (e.g., configured GitHub Pages / Cloudflare Pages domain) for browser WebSockets, while explicitly permitting absent Origin headers for the native .exe client.
 - Send room-state exclusively to the authenticated host on join/reconnect; viewers do not receive peer lists.
 
-**JSON Protocol (v: 1):**
+**JSON Protocol (v: 1):** `docs/PROTOCOL.md` is the normative protocol definition, including the documented extensions (`joined`, `kick` / `kicked`, `from` on relayed messages, and application close codes). The list below is the core subset.
 
 ```json
 {"type": "create", "v": 1, "peer_id": "..."}
@@ -201,7 +206,7 @@
 **Phase 5 — Native Viewer & Frameless Desktop UI (app-desktop):**
 
 - Implement H.264 RTP depacketizer/AU assembly, low-latency jitter buffer with active PLI/FIR sending, WMF D3D11 hardware decoder, NV12 -> BGRA blit to a waitable DXGI swapchain (MaximumFrameLatency = 1), Opus decoder + WASAPI playback with RTCP SR A/V sync, and the frameless UI (EnumWindows picker, room code copy, LAN/WAN preset toggle, viewer list + kick, Viewer mode).
-- **Verify:** .exe -> .exe and .exe -> Browser run simultaneously (multi-peer fan-out), meeting lazy-init RAM (< 15 MB idle at startup & post-teardown / < 30 MB active via GetProcessMemoryInfo PrivateUsage), separate host/viewer CPU targets, and zero idle wakeups (verified via ETW / WPA).
+- **Verify:** .exe -> .exe and .exe -> Browser run simultaneously (multi-peer fan-out), meeting the RAM targets of §2.A via GetProcessMemoryInfo PrivateUsage (< 15 MB idle at startup & post-teardown; < 30 MB app-attributable active; total under the ceiling of the configuration under test), separate host/viewer CPU targets, and zero idle wakeups (verified via ETW / WPA).
 
 ## 6. Testing & Verification Strategy
 
