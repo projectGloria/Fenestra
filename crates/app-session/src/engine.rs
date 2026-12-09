@@ -1,0 +1,373 @@
+//! Session engine: one thread, one event queue. Owns the signaling client and
+//! the video pipeline for the lifetime of the session child.
+//!
+//! Inputs (all funnelled into [`Ev`]): launcher IPC, signaling events,
+//! session-window clicks and pipeline output.
+
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::time::{Duration, Instant};
+
+use core_media::{PipelineConfig, PipelineEvent, Preset, VideoPipeline};
+use core_rtc::signaling::close;
+use core_rtc::{ServerMsg, SignalClient, SignalEvent};
+use fenestra_ipc::{self as ipc, EndReason, Mode, PresetId, Start, Target, ToChild, ToLauncher};
+use serde_json::json;
+
+use crate::target;
+use crate::ui::{self, UiCmd};
+
+pub enum Ev {
+    Ipc(Option<ToChild>),
+    Signal(u64, SignalEvent),
+    Ui(UiCmd),
+    Pipe(PipelineEvent),
+}
+
+impl Ev {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Ev::Ipc(_) => "ipc",
+            Ev::Signal(..) => "signal",
+            Ev::Ui(_) => "ui",
+            Ev::Pipe(_) => "pipeline",
+        }
+    }
+}
+
+type End = (EndReason, String);
+
+pub struct Engine {
+    cfg: Start,
+    tx: Sender<Ev>,
+    rx: Receiver<Ev>,
+    sig: Option<SignalClient>,
+    sig_gen: u64,
+    /// (room_code, host_token) once known.
+    room: Option<(String, String)>,
+    room_reported: bool,
+    joined: bool,
+    last_error: Option<String>,
+    retry_at: Option<Instant>,
+    backoff: Duration,
+    pipeline: Option<VideoPipeline>,
+    viewers: Vec<String>,
+    source_label: String,
+    rate_t0: Instant,
+    rate_aus: u64,
+    rate_bytes: u64,
+    encoder_line: String,
+}
+
+fn preset(p: PresetId) -> Preset {
+    match p {
+        PresetId::Lan => Preset::LAN,
+        PresetId::Wan => Preset::WAN,
+    }
+}
+
+fn to_launcher(m: &ToLauncher) {
+    let _ = ipc::write_line(&mut std::io::stdout(), m);
+}
+
+impl Engine {
+    pub fn new(cfg: Start, tx: Sender<Ev>, rx: Receiver<Ev>) -> Self {
+        let room = match (&cfg.room_code, &cfg.host_token) {
+            (Some(c), Some(t)) if cfg.mode == Mode::Share => Some((c.clone(), t.clone())),
+            _ => None,
+        };
+        Self {
+            cfg,
+            tx,
+            rx,
+            sig: None,
+            sig_gen: 0,
+            room,
+            room_reported: false,
+            joined: false,
+            last_error: None,
+            retry_at: None,
+            backoff: Duration::from_secs(1),
+            pipeline: None,
+            viewers: Vec::new(),
+            source_label: String::new(),
+            rate_t0: Instant::now(),
+            rate_aus: 0,
+            rate_bytes: 0,
+            encoder_line: String::new(),
+        }
+    }
+
+    pub fn run(mut self) -> End {
+        let end = self.main_loop();
+        // Teardown order: media first (stops frames), then signaling.
+        if let Some(p) = self.pipeline.take() {
+            p.stop();
+        }
+        if let Some(s) = self.sig.take() {
+            s.close();
+        }
+        ui::quit();
+        end
+    }
+
+    fn main_loop(&mut self) -> End {
+        if self.cfg.mode == Mode::Watch && self.cfg.room_code.is_none() {
+            return (EndReason::Error, "no room code to watch".into());
+        }
+        self.connect();
+        if self.cfg.mode == Mode::Share {
+            match self.cfg.target.clone().unwrap_or(Target::Pick) {
+                Target::Pick => ui::update(|v| v.picker = Some(target::choices())),
+                t => {
+                    if let Err(e) = self.start_share(&t) {
+                        return (EndReason::Error, e);
+                    }
+                }
+            }
+        } else {
+            ui::update(|v| v.status = "Connecting\u{2026}".into());
+        }
+        loop {
+            let ev = match self.retry_at {
+                Some(at) => match self.rx.recv_timeout(at.saturating_duration_since(Instant::now())) {
+                    Ok(e) => e,
+                    Err(RecvTimeoutError::Timeout) => {
+                        self.retry_at = None;
+                        self.connect();
+                        continue;
+                    }
+                    Err(RecvTimeoutError::Disconnected) => return (EndReason::Stopped, String::new()),
+                },
+                None => match self.rx.recv() {
+                    Ok(e) => e,
+                    Err(_) => return (EndReason::Stopped, String::new()),
+                },
+            };
+            if let Some(end) = self.handle(ev) {
+                return end;
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ signaling
+
+    fn connect(&mut self) {
+        if let Some(old) = self.sig.take() {
+            old.close();
+        }
+        self.sig_gen += 1;
+        self.joined = false;
+        let mut url = self.cfg.signaling_url.clone();
+        if !url.ends_with('/') {
+            url.push('/');
+        }
+        let code = match self.cfg.mode {
+            Mode::Share => self.room.as_ref().map(|r| r.0.clone()),
+            Mode::Watch => self.cfg.room_code.clone(),
+        };
+        if let Some(c) = code {
+            url.push_str(&c);
+        }
+        let (tx, gen) = (self.tx.clone(), self.sig_gen);
+        self.sig = Some(SignalClient::connect(url, move |e| {
+            let _ = tx.send(Ev::Signal(gen, e));
+        }));
+    }
+
+    fn send(&self, v: serde_json::Value) {
+        if let Some(s) = &self.sig {
+            s.send(&v);
+        }
+    }
+
+    fn retry(&mut self, after: Option<Duration>, why: &str) {
+        let d = after.unwrap_or(self.backoff);
+        if after.is_none() {
+            self.backoff = (self.backoff * 2).min(Duration::from_secs(30));
+        }
+        self.retry_at = Some(Instant::now() + d);
+        let why = why.to_string();
+        ui::update(|v| v.detail = format!("{why} Retrying in {} s.", d.as_secs().max(1)));
+    }
+
+    fn on_signal(&mut self, e: SignalEvent) -> Option<End> {
+        match e {
+            SignalEvent::Open => {
+                let peer = self.cfg.peer_id.clone();
+                match (self.cfg.mode, &self.room) {
+                    (Mode::Share, Some((_, tok))) => self.send(json!({"type":"join","v":1,"role":"host","peer_id":peer,"host_token":tok})),
+                    (Mode::Share, None) => self.send(json!({"type":"create","v":1,"peer_id":peer})),
+                    (Mode::Watch, _) => self.send(json!({"type":"join","v":1,"role":"viewer","peer_id":peer})),
+                }
+                None
+            }
+            SignalEvent::Message(m) => self.on_message(m),
+            SignalEvent::Closed { code, reason } => {
+                self.sig = None;
+                let was_joined = std::mem::replace(&mut self.joined, false);
+                let err = self.last_error.take().unwrap_or(reason);
+                match (self.cfg.mode, code) {
+                    // Stored room is gone (expired, or another signaling deployment): create a new one.
+                    (Mode::Share, Some(close::UNAUTHORIZED)) | (Mode::Share, Some(close::EXPIRED)) if self.room.is_some() && !was_joined => {
+                        self.room = None;
+                        self.connect();
+                        None
+                    }
+                    (_, Some(close::UNAUTHORIZED)) => Some((EndReason::Error, format!("signaling refused the session: {err}"))),
+                    (_, Some(close::ROOM_FULL)) => Some((EndReason::Error, "this room is full".into())),
+                    (_, Some(close::KICKED)) => Some((EndReason::Kicked, String::new())),
+                    (_, Some(close::REPLACED)) => Some((EndReason::Error, "this room was opened by another Fenestra session".into())),
+                    (_, Some(close::EXPIRED)) => Some((EndReason::Error, "the room has expired".into())),
+                    (Mode::Watch, Some(close::HOST_NOT_PRESENT)) => {
+                        ui::update(|v| v.status = "Waiting for the host\u{2026}".into());
+                        self.retry(Some(Duration::from_secs(5)), "The host is not sharing yet.");
+                        None
+                    }
+                    _ => {
+                        ui::update(|v| v.status = "Reconnecting to signaling\u{2026}".into());
+                        self.retry(None, &format!("Signaling connection lost ({err})."));
+                        None
+                    }
+                }
+            }
+        }
+    }
+
+    fn on_message(&mut self, m: ServerMsg) -> Option<End> {
+        match m {
+            ServerMsg::RoomCreated { room_code, host_token } => {
+                self.room = Some((room_code, host_token));
+                self.room_reported = false;
+                self.on_joined();
+            }
+            ServerMsg::RoomState { viewers } => {
+                if !self.joined {
+                    self.on_joined();
+                }
+                self.viewers = viewers.into_iter().map(|v| v.peer_id).collect();
+                to_launcher(&ToLauncher::Viewers { count: self.viewers.len() as u32 });
+                let list = self.viewers.clone();
+                ui::update(|v| v.viewers = list);
+                // Phase 3: a new viewer gets an offer from its own str0m peer.
+            }
+            ServerMsg::Joined { room_code } => {
+                self.joined = true;
+                self.backoff = Duration::from_secs(1);
+                ui::update(|v| {
+                    v.status = format!("Joined room {room_code}");
+                    v.detail = "Waiting for the host's stream. (Native playback arrives with the native viewer, Phase 5.)".into();
+                });
+            }
+            ServerMsg::Offer { from, .. } | ServerMsg::Answer { from, .. } | ServerMsg::Renegotiate { from, .. } | ServerMsg::Ice { from, .. } => {
+                eprintln!("session: signaling from {from} ignored (WebRTC not wired yet)");
+            }
+            ServerMsg::PeerLeft { peer_id } => {
+                self.viewers.retain(|p| p != &peer_id);
+                let list = self.viewers.clone();
+                ui::update(|v| v.viewers = list);
+            }
+            ServerMsg::Kicked { reason } => return Some((EndReason::Kicked, reason)),
+            ServerMsg::Error { code, message } => {
+                eprintln!("session: signaling error {code}: {message}");
+                self.last_error = Some(format!("{code}: {message}"));
+            }
+            ServerMsg::Unknown => {}
+        }
+        None
+    }
+
+    /// Host is (re)authenticated: report the room to the launcher once.
+    fn on_joined(&mut self) {
+        self.joined = true;
+        self.backoff = Duration::from_secs(1);
+        let Some((code, token)) = self.room.clone() else { return };
+        let share_url = format!("{}{}", self.cfg.viewer_url, code);
+        if !self.room_reported {
+            self.room_reported = true;
+            to_launcher(&ToLauncher::Room { room_code: code.clone(), host_token: token, share_url: share_url.clone() });
+        }
+        let label = self.source_label.clone();
+        ui::update(|v| {
+            v.room = Some(code);
+            v.share_url = Some(share_url);
+            if !label.is_empty() {
+                v.status = format!("Sharing {label}");
+            }
+        });
+    }
+
+    // ---------------------------------------------------------------- media
+
+    fn start_share(&mut self, t: &Target) -> Result<(), String> {
+        let r = target::resolve(t)?;
+        self.source_label = r.label.clone();
+        let label = r.label.clone();
+        ui::update(|v| {
+            v.status = format!("Starting {label}\u{2026}");
+            v.detail = format!("GPU: {}", r.adapter_name);
+        });
+        let tx = self.tx.clone();
+        let cfg = PipelineConfig::new(r.adapter_luid, r.source, preset(self.cfg.preset));
+        let p = VideoPipeline::new(cfg, move |e| {
+            let _ = tx.send(Ev::Pipe(e));
+        })?;
+        p.start()?;
+        self.pipeline = Some(p);
+        let label = r.label;
+        ui::update(|v| v.status = format!("Sharing {label}"));
+        to_launcher(&ToLauncher::Status { text: format!("sharing {}", self.source_label) });
+        Ok(())
+    }
+
+    fn on_pipeline(&mut self, e: PipelineEvent) -> Option<End> {
+        match e {
+            PipelineEvent::Au(au) => {
+                // Phase 3: fan out to every connected peer.
+                self.rate_aus += 1;
+                self.rate_bytes += au.data.len() as u64;
+                let dt = self.rate_t0.elapsed();
+                if dt >= Duration::from_secs(1) {
+                    let fps = self.rate_aus as f64 / dt.as_secs_f64();
+                    let mbps = self.rate_bytes as f64 * 8.0 / dt.as_secs_f64() / 1e6;
+                    let line = format!("{} \u{00b7} {fps:.0} fps \u{00b7} {mbps:.1} Mbps", self.encoder_line);
+                    ui::update(|v| v.detail = line);
+                    self.rate_t0 = Instant::now();
+                    self.rate_aus = 0;
+                    self.rate_bytes = 0;
+                }
+            }
+            PipelineEvent::EncoderStarted { name, profile, preset } => {
+                self.encoder_line = format!("{} \u{00b7} {profile:?} \u{00b7} {}", name.trim(), preset.name);
+            }
+            PipelineEvent::ProfileRejected { profile, reason } => eprintln!("session: profile {profile:?} rejected: {reason}"),
+            PipelineEvent::SourceClosed => return Some((EndReason::SourceClosed, String::new())),
+            PipelineEvent::NonSdrSource { format } => {
+                ui::update(|v| {
+                    v.status = "This content is HDR".into();
+                    v.detail = format!("HDR sources are not supported in v1 (surface format {format}). Turn off HDR for this display in Windows Settings.");
+                });
+            }
+            PipelineEvent::Error(e) => return Some((EndReason::Error, e)),
+        }
+        None
+    }
+
+    // ------------------------------------------------------------ dispatch
+
+    fn handle(&mut self, ev: Ev) -> Option<End> {
+        match ev {
+            Ev::Ipc(Some(ToChild::Stop)) | Ev::Ipc(None) => Some((EndReason::Stopped, String::new())),
+            Ev::Ipc(Some(ToChild::Start(_))) => None,
+            Ev::Signal(gen, e) if gen == self.sig_gen => self.on_signal(e),
+            Ev::Signal(..) => None,
+            Ev::Ui(UiCmd::Stop) => Some((EndReason::Stopped, String::new())),
+            Ev::Ui(UiCmd::Pick(t)) => self.start_share(&t).err().map(|e| (EndReason::Error, e)),
+            Ev::Ui(UiCmd::Kick(peer)) => {
+                // Phase 3: send {"type":"kicked"} over the control DataChannel first.
+                self.send(json!({"type":"kick","target":peer,"reason":"Removed by the host"}));
+                None
+            }
+            Ev::Pipe(e) => self.on_pipeline(e),
+        }
+    }
+}

@@ -1,0 +1,19 @@
+[package]
+name = "app-session"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "fenestra-session.exe: one per Share/Watch; owns signaling, capture, encode, WebRTC and the session window (spec §3.E)."
+
+[[bin]]
+name = "fenestra-session"
+path = "src/main.rs"
+
+[dependencies]
+core-capture.workspace = true
+core-media.workspace = true
+core-rtc.workspace = true
+fenestra-ipc.workspace = true
+serde_json.workspace = true
+windows.workspace = true
+windows-core.workspace = true

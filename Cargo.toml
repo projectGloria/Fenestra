@@ -5,6 +5,8 @@ members = [
     "crates/core-media",
     "crates/core-rtc",
     "crates/app-desktop",
+    "crates/app-session",
+    "crates/ipc",
     "spikes/phase0",
     "tools/phase2-verify",
 ]
@@ -37,6 +39,14 @@ windows = { version = "0.61", features = [
     "Win32_Media_KernelStreaming",
     "Win32_Media_MediaFoundation",
     "Win32_Security",
+    "Win32_Security_Cryptography",
+    "Win32_System_JobObjects",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_Shell",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Controls",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Ole",
@@ -53,6 +63,9 @@ windows = { version = "0.61", features = [
 core-capture = { path = "crates/core-capture" }
 core-media = { path = "crates/core-media" }
 core-rtc = { path = "crates/core-rtc" }
+fenestra-ipc = { path = "crates/ipc" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 
 [profile.release]
 lto = "thin"

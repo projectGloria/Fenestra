@@ -5,3 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+serde.workspace = true
+serde_json.workspace = true
+tungstenite = { version = "0.30", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
+# ring backend only (no aws-lc-sys / cmake / nasm toolchain requirement).
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }

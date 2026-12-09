@@ -5,3 +5,4 @@ signaling-worker/.wrangler
 *.log
 /out
 .dev.vars
+__pycache__/

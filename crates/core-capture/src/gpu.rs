@@ -109,6 +109,20 @@ impl Gpu {
     }
 }
 
+/// The adapter that scans out `monitor` (on hybrid laptops this is the GPU
+/// whose display the shared content is composed on).
+pub fn adapter_for_monitor(monitor: windows::Win32::Graphics::Gdi::HMONITOR) -> Result<Option<Adapter>> {
+    for a in adapters()? {
+        for i in 0.. {
+            let Ok(o) = (unsafe { a.adapter.EnumOutputs(i) }) else { break };
+            if unsafe { o.GetDesc()? }.Monitor == monitor {
+                return Ok(Some(a));
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// One display output and whether Windows HDR is currently enabled on it.
 #[derive(Debug, Clone)]
 pub struct OutputInfo {
