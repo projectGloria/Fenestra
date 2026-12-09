@@ -17,7 +17,7 @@ new_sqlite_classes = ["Room", "RateLimiter"]
 [vars]
 # Comma-separated exact-match HTTPS origins of the hosted web viewer.
 # Requests WITHOUT an Origin header (the native .exe) are always allowed.
-ALLOWED_ORIGINS = "https://fenestra.example.pages.dev"
+ALLOWED_ORIGINS = "https://fenestra-viewer.projectgloria.workers.dev"
 MAX_VIEWERS = "5"
 ROOM_TTL_SECONDS = "86400"
 CONNECT_LIMIT_PER_MIN = "30"

@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 use windows::Win32::Foundation::{HLOCAL, LocalFree};
 use windows::Win32::Security::Cryptography::*;
 
-pub const DEFAULT_SIGNALING_URL: &str = "wss://fenestra-signaling.example.workers.dev/room/";
-pub const DEFAULT_VIEWER_URL: &str = "https://fenestra.example.pages.dev/#";
+pub const DEFAULT_SIGNALING_URL: &str = "wss://fenestra-signaling.projectgloria.workers.dev/room/";
+pub const DEFAULT_VIEWER_URL: &str = "https://fenestra-viewer.projectgloria.workers.dev/#";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
