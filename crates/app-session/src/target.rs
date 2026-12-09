@@ -5,7 +5,7 @@ use core_capture::{gpu, picker, CaptureSource};
 use fenestra_ipc::Target;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::UI::WindowsAndMessaging::IsWindow;
+use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, IsWindow};
 
 #[derive(Clone, Debug)]
 pub struct Resolved {
@@ -13,6 +13,7 @@ pub struct Resolved {
     pub label: String,
     pub adapter_luid: i64,
     pub adapter_name: String,
+    pub pid: Option<u32>,
 }
 
 #[derive(Clone, Debug)]
@@ -74,13 +75,17 @@ pub fn resolve(t: &Target) -> Result<Resolved, String> {
             (CaptureSource::Window(w.hwnd), w.title)
         }
     };
-    let monitor = match source {
-        CaptureSource::Monitor(m) => m,
-        CaptureSource::Window(h) => unsafe { MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) },
+    let (monitor, pid) = match source {
+        CaptureSource::Monitor(m) => (m, None),
+        CaptureSource::Window(h) => {
+            let mut pid = 0u32;
+            unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
+            (unsafe { MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) }, (pid != 0).then_some(pid))
+        }
     };
     let adapter = match gpu::adapter_for_monitor(monitor).map_err(|e| e.to_string())? {
         Some(a) => a,
         None => gpu::adapters().map_err(|e| e.to_string())?.into_iter().next().ok_or("no hardware GPU adapter")?,
     };
-    Ok(Resolved { source, label, adapter_luid: adapter.luid, adapter_name: adapter.name })
+    Ok(Resolved { source, label, adapter_luid: adapter.luid, adapter_name: adapter.name, pid })
 }

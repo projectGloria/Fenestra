@@ -26,6 +26,7 @@ pub enum UiCmd {
     Stop,
     Pick(Target),
     Kick(String),
+    ToggleAudioMode,
 }
 
 #[derive(Default)]
@@ -33,6 +34,7 @@ pub struct View {
     pub mode: Option<Mode>,
     pub status: String,
     pub detail: String,
+    pub audio_label: String,
     pub room: Option<String>,
     pub share_url: Option<String>,
     pub viewers: Vec<String>,
@@ -51,6 +53,7 @@ enum Hit {
     Minimize,
     Stop,
     Copy,
+    ToggleAudio,
     Kick(String),
     Pick(usize),
 }
@@ -303,7 +306,13 @@ unsafe fn paint(h: HWND) {
                 p.text(v.share_url.as_deref().unwrap_or(""), rect(16, 168, wl - 32, 20, s), p.regular, 0x808080, DT_SINGLELINE | DT_VCENTER | DT_PATH_ELLIPSIS);
             }
             let head = format!("Viewers ({}/{})", v.viewers.len(), v.max_viewers);
-            p.text(&head, rect(16, 200, wl - 32, 24, s), p.bold, 0x1a1a1a, DT_SINGLELINE | DT_VCENTER);
+            p.text(&head, rect(16, 200, wl - 160, 24, s), p.bold, 0x1a1a1a, DT_SINGLELINE | DT_VCENTER);
+            if !v.audio_label.is_empty() {
+                let r = rect(wl - 140, 198, 124, 26, s);
+                let idx = hits.len();
+                p.button(&v.audio_label, r, v.hover == Some(idx), false);
+                hits.push((r, Hit::ToggleAudio));
+            }
             if v.viewers.is_empty() {
                 p.text("No one is watching yet.", rect(16, 230, wl - 32, 30, s), p.regular, 0x808080, DT_SINGLELINE | DT_VCENTER);
             }
@@ -414,6 +423,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             let (x, y) = xy(lp);
             match hit_at(x, y).map(|(_, h)| h) {
                 Some(Hit::Close) | Some(Hit::Stop) => send(UiCmd::Stop),
+                Some(Hit::ToggleAudio) => send(UiCmd::ToggleAudioMode),
                 Some(Hit::Minimize) => {
                     let _ = ShowWindow(h, SW_MINIMIZE);
                 }

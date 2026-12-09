@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 
 use str0m::change::{SdpAnswer, SdpPendingOffer};
 use str0m::channel::ChannelId;
+use str0m::format::{Codec, FormatParams};
 use str0m::media::{Direction, Frequency, MediaKind, MediaTime, Mid, Pt};
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc, RtcConfig};
@@ -32,6 +33,7 @@ use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc, RtcConfig}
 /// Payload types used in our offer.
 const PT_H264: u8 = 96;
 const PT_RTX: u8 = 97;
+const PT_OPUS: u8 = 111;
 /// A peer that is not connected this long after its offer is dropped.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// ICE `Disconnected` this long triggers an ICE restart.
@@ -53,6 +55,7 @@ pub enum HostCmd {
     /// `candidate:` line from the viewer's trickle ICE.
     RemoteIce { peer: String, candidate: String },
     Au { data: Arc<[u8]>, pts_100ns: i64, keyframe: bool },
+    Audio { data: Arc<[u8]>, pts_48k: u64 },
     /// JSON text on the control DataChannel; `None` = every peer.
     Control { peer: Option<String>, json: String },
     Kick { peer: String, reason: String },
@@ -141,6 +144,7 @@ struct Peer {
     id: String,
     rtc: Rtc,
     mid: Mid,
+    audio_mid: Mid,
     chan: ChannelId,
     chan_open: bool,
     pending: Option<SdpPendingOffer>,
@@ -153,6 +157,7 @@ struct Peer {
     kick: Option<(Instant, String)>,
     dead: Option<String>,
     pt: Option<Pt>,
+    audio_pt: Option<Pt>,
 }
 
 struct Worker {
@@ -385,6 +390,20 @@ impl Worker {
                     }
                 }
             }
+            HostCmd::Audio { data, pts_48k } => {
+                let now = Instant::now();
+                let t = MediaTime::new(pts_48k, Frequency::FORTY_EIGHT_KHZ);
+                for p in self.peers.values_mut() {
+                    if !p.connected || p.kick.is_some() || p.dead.is_some() {
+                        continue;
+                    }
+                    let Some(pt) = p.audio_pt else { continue };
+                    let Some(w) = p.rtc.writer(p.audio_mid) else { continue };
+                    if let Err(e) = w.write(pt, now, t, data.clone()) {
+                        p.dead = Some(format!("audio write: {e}"));
+                    }
+                }
+            }
             HostCmd::Control { peer, json } => {
                 for p in self.peers.values_mut() {
                     if peer.as_ref().is_none_or(|id| id == &p.id) && p.chan_open {
@@ -440,6 +459,21 @@ impl Worker {
         let Some(plid) = self.profile else { return };
         let mut cfg = RtcConfig::new().clear_codecs().set_stats_interval(Some(Duration::from_secs(1)));
         cfg.codec_config().add_h264(PT_H264.into(), Some(PT_RTX.into()), true, plid);
+        cfg.codec_config().add_config(
+            PT_OPUS.into(),
+            None,
+            Codec::Opus,
+            Frequency::FORTY_EIGHT_KHZ,
+            Some(2),
+            FormatParams {
+                min_p_time: Some(20),
+                use_inband_fec: Some(true),
+                use_dtx: Some(false),
+                stereo: Some(true),
+                sprop_stereo: Some(true),
+                ..Default::default()
+            },
+        );
         let mut rtc = cfg.build(Instant::now());
         // Candidates must exist before the offer is built (no host-side trickle).
         let host = self.host_addr();
@@ -453,6 +487,7 @@ impl Worker {
         }
         let mut api = rtc.sdp_api();
         let mid = api.add_media(MediaKind::Video, Direction::SendOnly, None, None, None);
+        let audio_mid = api.add_media(MediaKind::Audio, Direction::SendOnly, None, None, None);
         let chan = api.add_channel("control".into());
         let Some((offer, pending)) = api.apply() else {
             self.emit(HostEvent::Closed { peer: id, reason: "could not build an offer".into() });
@@ -462,7 +497,7 @@ impl Worker {
         let now = Instant::now();
         self.peers.insert(
             id.clone(),
-            Peer { id: id.clone(), rtc, mid, chan, chan_open: false, pending: Some(pending), created: now, connected: false, need_key: true, disconnected_at: None, restarted_at: None, kick: None, dead: None, pt: None },
+            Peer { id: id.clone(), rtc, mid, audio_mid, chan, chan_open: false, pending: Some(pending), created: now, connected: false, need_key: true, disconnected_at: None, restarted_at: None, kick: None, dead: None, pt: None, audio_pt: None },
         );
         self.emit(HostEvent::Offer { peer: id, sdp, renegotiate: false });
     }
@@ -477,13 +512,17 @@ impl Worker {
             return;
         }
         if p.pt.is_none() {
-            p.pt = p.rtc.writer(p.mid).and_then(|w| w.payload_params().find(|pp| pp.spec().codec == str0m::format::Codec::H264).map(|pp| pp.pt()));
+            p.pt = p.rtc.writer(p.mid).and_then(|w| w.payload_params().find(|pp| pp.spec().codec == Codec::H264).map(|pp| pp.pt()));
             if p.pt.is_none() {
                 let reason = if firefox { "This stream requires Chrome or Edge (Firefox cannot decode this H.264 profile)".to_string() } else { "The viewer cannot decode this stream's H.264 profile".to_string() };
                 let mut p = self.peers.remove(id).unwrap();
                 p.rtc.disconnect();
                 self.emit(HostEvent::Refused { peer: id.to_string(), reason, firefox });
+                return;
             }
+        }
+        if p.audio_pt.is_none() {
+            p.audio_pt = p.rtc.writer(p.audio_mid).and_then(|w| w.payload_params().find(|pp| pp.spec().codec == Codec::Opus).map(|pp| pp.pt()));
         }
     }
 
@@ -641,10 +680,17 @@ mod tests {
         };
         host.stop();
         let rtpmaps: Vec<_> = sdp.lines().filter(|l| l.starts_with("a=rtpmap:")).collect();
-        assert_eq!(rtpmaps.len(), 2, "{sdp}");
+        assert_eq!(rtpmaps.len(), 3, "{sdp}");
         assert!(rtpmaps.iter().any(|l| l.contains("H264/90000")));
+        assert!(rtpmaps.iter().any(|l| l.contains("opus/48000/2")));
         assert!(sdp.contains("profile-level-id=42e02a"));
         assert!(sdp.contains("packetization-mode=1"));
+        assert!(sdp.contains("useinbandfec=1"));
+        assert!(sdp.contains("usedtx=0"));
+        assert!(sdp.contains("stereo=1"));
+        assert!(sdp.contains("sprop-stereo=1"));
+        assert!(sdp.contains("minptime=20"));
+        assert!(sdp.contains("m=audio"));
         assert!(sdp.contains("m=application"));
         assert!(sdp.contains("a=sendonly"));
         assert!(sdp.contains("typ host"));

@@ -225,10 +225,14 @@ function summarize(m, from = 0) {
 }
 
 async function stats(v) {
-  return v.eval(`(async () => { const pc = window.__pc; if (!pc) return "{}"; const r = await pc.getStats(); let o = {};
-    r.forEach((s) => { if (s.type === "inbound-rtp" && s.kind === "video") o = { framesDecoded: s.framesDecoded, keyFramesDecoded: s.keyFramesDecoded, framesDropped: s.framesDropped, fps: s.framesPerSecond, w: s.frameWidth, h: s.frameHeight, bytes: s.bytesReceived, lost: s.packetsLost, nack: s.nackCount, pli: s.pliCount, fir: s.firCount, jitterBufferDelay: s.jitterBufferDelay, jitterBufferEmittedCount: s.jitterBufferEmittedCount, decoder: s.decoderImplementation, codecId: s.codecId }; });
+  return v.eval(`(async () => { const pc = window.__pc; if (!pc) return "{}"; const r = await pc.getStats(); let o = {}; let a = {};
+    r.forEach((s) => {
+      if (s.type === "inbound-rtp" && s.kind === "video") o = { framesDecoded: s.framesDecoded, keyFramesDecoded: s.keyFramesDecoded, framesDropped: s.framesDropped, fps: s.framesPerSecond, w: s.frameWidth, h: s.frameHeight, bytes: s.bytesReceived, lost: s.packetsLost, nack: s.nackCount, pli: s.pliCount, fir: s.firCount, jitterBufferDelay: s.jitterBufferDelay, jitterBufferEmittedCount: s.jitterBufferEmittedCount, decoder: s.decoderImplementation, codecId: s.codecId };
+      if (s.type === "inbound-rtp" && s.kind === "audio") a = { audioPackets: s.packetsReceived, audioBytes: s.bytesReceived, audioLost: s.packetsLost, audioCodecId: s.codecId, audioJitterBufferMs: s.jitterBufferEmittedCount ? +(1000 * s.jitterBufferDelay / s.jitterBufferEmittedCount).toFixed(1) : null };
+    });
     if (o.codecId) { const c = r.get(o.codecId); o.codec = c && (c.mimeType + " " + (c.sdpFmtpLine || "")); }
-    return JSON.stringify(o); })()`).then(JSON.parse);
+    if (a.audioCodecId) { const c = r.get(a.audioCodecId); a.audioCodec = c && (c.mimeType + " " + (c.sdpFmtpLine || "")); }
+    return JSON.stringify({ ...o, ...a }); })()`).then(JSON.parse);
 }
 
 // ----------------------------------------------------------------- main
@@ -302,6 +306,10 @@ try {
     mbps: +(((st1.bytes - st0.bytes) * 8) / secs / 1e6).toFixed(2),
     lost: st1.lost - st0.lost, nack: st1.nack, pli: st1.pli, keyframes: st1.keyFramesDecoded,
     jitter_buffer_ms: st1.jitterBufferEmittedCount ? +((1000 * (st1.jitterBufferDelay - st0.jitterBufferDelay)) / (st1.jitterBufferEmittedCount - st0.jitterBufferEmittedCount)).toFixed(1) : null,
+    audio_packets: (st1.audioPackets ?? 0) - (st0.audioPackets ?? 0),
+    audio_kbps: +((((st1.audioBytes ?? 0) - (st0.audioBytes ?? 0)) * 8) / secs / 1e3).toFixed(1),
+    audio_codec: st1.audioCodec,
+    audio_jitter_ms: st1.audioJitterBufferMs,
     latency_ms: summarize(s1, s0.lat.length), undecoded: s1.undecoded - s0.undecoded,
   });
   log("A steady", report.A);

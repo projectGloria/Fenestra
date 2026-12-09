@@ -53,6 +53,7 @@ fn main() {
         Some("rate") => rate(&args),
         Some("encbench") => encbench(&args),
         Some("govern") => govern(&args),
+        Some("audio") => audio_check(&args),
         _ => {
             eprintln!("usage: phase2-verify probe | run ... | colorbars ...");
             2
@@ -786,4 +787,101 @@ fn govern(args: &[String]) -> i32 {
     enc.shutdown();
     unsafe { windows::Win32::Media::timeEndPeriod(1) };
     0
+}
+
+fn write_test_tone_wav(path: &std::path::Path, secs: f32) -> std::io::Result<()> {
+    let rate = 48_000u32;
+    let n = (rate as f32 * secs) as u32;
+    let mut w = Vec::with_capacity(44 + n as usize * 4);
+    let data_len = n * 4;
+    w.extend_from_slice(b"RIFF");
+    w.extend_from_slice(&(36 + data_len).to_le_bytes());
+    w.extend_from_slice(b"WAVEfmt ");
+    w.extend_from_slice(&16u32.to_le_bytes());
+    w.extend_from_slice(&1u16.to_le_bytes());
+    w.extend_from_slice(&2u16.to_le_bytes());
+    w.extend_from_slice(&rate.to_le_bytes());
+    w.extend_from_slice(&(rate * 4).to_le_bytes());
+    w.extend_from_slice(&4u16.to_le_bytes());
+    w.extend_from_slice(&16u16.to_le_bytes());
+    w.extend_from_slice(b"data");
+    w.extend_from_slice(&data_len.to_le_bytes());
+    for i in 0..n {
+        let s = ((i as f32 * 440.0 * std::f32::consts::TAU / rate as f32).sin() * 0.05 * 32767.0) as i16;
+        w.extend_from_slice(&s.to_le_bytes());
+        w.extend_from_slice(&s.to_le_bytes());
+    }
+    std::fs::write(path, w)
+}
+
+fn audio_check(_args: &[String]) -> i32 {
+    use core_media::{AudioEvent, AudioMode, AudioPipeline};
+    use opus1::{Channels, OpusDecoder, SampleRate};
+    use std::sync::{Arc, Mutex};
+
+    let out_dir = std::path::Path::new("out");
+    let _ = std::fs::create_dir_all(out_dir);
+    let abs = std::fs::canonicalize(out_dir).unwrap_or_else(|_| out_dir.to_path_buf());
+    let abs = std::path::PathBuf::from(abs.to_string_lossy().trim_start_matches(r"\\?\").to_string());
+    let wav = abs.join("p4_tone.wav");
+    write_test_tone_wav(&wav, 9.0).unwrap();
+
+    let inner = format!("(New-Object Media.SoundPlayer '{}').PlaySync()", wav.display());
+    let launcher = format!(
+        "(Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{{CommandLine='powershell -NoProfile -WindowStyle Hidden -Command \"{}\"'}}).ProcessId",
+        inner.replace('\'', "''")
+    );
+    let out = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &launcher])
+        .output()
+        .unwrap();
+    let tone_pid: u32 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap_or(0);
+    println!("tone player pid {tone_pid} (spawned via WMI, outside host tree)");
+    std::thread::sleep(Duration::from_millis(2000));
+
+    let me = std::process::id();
+    let cases = [
+        ("ProcessTree(tone_pid)", AudioMode::ProcessTree(tone_pid), true),
+        ("ProcessTree(self_pid)", AudioMode::ProcessTree(me), false),
+        ("SystemExcludeSelf", AudioMode::SystemExcludeSelf, true),
+    ];
+    let mut all_ok = tone_pid != 0;
+    for (label, mode, expect_signal) in cases {
+        let pkts: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+        let p2 = pkts.clone();
+        let pipe = AudioPipeline::start(mode, move |ev| {
+            if let AudioEvent::Packet { data, .. } = ev {
+                p2.lock().unwrap().push(data);
+            }
+        })
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(1500));
+        pipe.stop();
+        let captured = pkts.lock().unwrap().clone();
+        let mut dec = OpusDecoder::new(SampleRate::Hz48000, Channels::Stereo).unwrap();
+        let mut out_pcm = vec![0.0f32; 960 * 2];
+        let (mut peak, mut sumsq, mut samples) = (0.0f32, 0.0f64, 0u64);
+        for pkt in &captured {
+            if let Ok(n) = dec.decode(pkt, 960, &mut out_pcm) {
+                for &s in &out_pcm[..n * 2] {
+                    peak = peak.max(s.abs());
+                    sumsq += (s * s) as f64;
+                    samples += 1;
+                }
+            }
+        }
+        let rms = if samples > 0 { (sumsq / samples as f64).sqrt() as f32 } else { 0.0 };
+        let ok = if expect_signal { peak > 0.02 } else { peak < 0.001 };
+        all_ok &= ok;
+        println!(
+            "  [{ok_s}] {label}: packets={}, decoded_samples={}, peak={peak:.4}, rms={rms:.4}",
+            captured.len(),
+            samples,
+            ok_s = if ok { "PASS" } else { "FAIL" }
+        );
+    }
+
+    let _ = std::process::Command::new("taskkill").args(["/PID", &tone_pid.to_string(), "/F"]).output();
+    let _ = std::fs::remove_file(&wav);
+    if all_ok { 0 } else { 1 }
 }

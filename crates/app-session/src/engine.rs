@@ -9,7 +9,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use core_media::{PipelineConfig, PipelineEvent, Preset, VideoPipeline};
+use core_media::{AudioEvent, AudioMode, AudioPipeline, PipelineConfig, PipelineEvent, Preset, VideoPipeline};
 use core_rtc::signaling::close;
 use core_rtc::{HostCmd, HostEvent, RtcHost, ServerMsg, SignalClient, SignalEvent};
 use fenestra_ipc::{self as ipc, EndReason, Mode, PresetId, Start, Target, ToChild, ToLauncher};
@@ -23,6 +23,7 @@ pub enum Ev {
     Signal(u64, SignalEvent),
     Ui(UiCmd),
     Pipe(PipelineEvent),
+    Audio(AudioEvent),
     Rtc(HostEvent),
 }
 
@@ -33,6 +34,7 @@ impl Ev {
             Ev::Signal(..) => "signal",
             Ev::Ui(_) => "ui",
             Ev::Pipe(_) => "pipeline",
+            Ev::Audio(_) => "audio",
             Ev::Rtc(_) => "rtc",
         }
     }
@@ -54,6 +56,9 @@ pub struct Engine {
     retry_at: Option<Instant>,
     backoff: Duration,
     pipeline: Option<VideoPipeline>,
+    audio: Option<AudioPipeline>,
+    target_pid: Option<u32>,
+    audio_mode: Option<AudioMode>,
     viewers: Vec<String>,
     /// Share: str0m peers, one per viewer.
     rtc: Option<RtcHost>,
@@ -97,6 +102,9 @@ impl Engine {
             retry_at: None,
             backoff: Duration::from_secs(1),
             pipeline: None,
+            audio: None,
+            target_pid: None,
+            audio_mode: None,
             viewers: Vec::new(),
             rtc: None,
             peers: HashMap::new(),
@@ -114,6 +122,9 @@ impl Engine {
         // Teardown order: media first (stops frames), then signaling.
         if let Some(p) = self.pipeline.take() {
             p.stop();
+        }
+        if let Some(a) = self.audio.take() {
+            a.stop();
         }
         if let Some(r) = self.rtc.take() {
             r.stop();
@@ -423,6 +434,32 @@ impl Engine {
         })?;
         p.start()?;
         self.pipeline = Some(p);
+        self.target_pid = r.pid;
+        let audio_mode = match std::env::var("FENESTRA_AUDIO_MODE").ok().as_deref() {
+            Some("off") => None,
+            Some("system") => Some(AudioMode::SystemExcludeSelf),
+            Some(s) if s.strip_prefix("pid:").and_then(|n| n.parse::<u32>().ok()).is_some() => {
+                Some(AudioMode::ProcessTree(s.strip_prefix("pid:").unwrap().parse::<u32>().unwrap()))
+            }
+            _ => Some(r.pid.map(AudioMode::ProcessTree).unwrap_or(AudioMode::SystemExcludeSelf)),
+        };
+        if let Some(mode) = audio_mode {
+            let atx = self.tx.clone();
+            match AudioPipeline::start(mode, move |e| {
+                let _ = atx.send(Ev::Audio(e));
+            }) {
+                Ok(a) => {
+                    self.audio = Some(a);
+                    self.audio_mode = Some(mode);
+                    let lbl = match mode {
+                        AudioMode::ProcessTree(_) => "App audio",
+                        AudioMode::SystemExcludeSelf => "System audio",
+                    };
+                    ui::update(|v| v.audio_label = lbl.into());
+                }
+                Err(e) => eprintln!("session: audio disabled ({e})"),
+            }
+        }
         let label = r.label;
         ui::update(|v| v.status = format!("Sharing {label}"));
         to_launcher(&ToLauncher::Status { text: format!("sharing {}", self.source_label) });
@@ -480,6 +517,22 @@ impl Engine {
             Ev::Signal(..) => None,
             Ev::Ui(UiCmd::Stop) => Some((EndReason::Stopped, String::new())),
             Ev::Ui(UiCmd::Pick(t)) => self.start_share(&t).err().map(|e| (EndReason::Error, e)),
+            Ev::Ui(UiCmd::ToggleAudioMode) => {
+                if let (Some(a), Some(pid), Some(cur)) = (&self.audio, self.target_pid, self.audio_mode) {
+                    let next = match cur {
+                        AudioMode::ProcessTree(_) => AudioMode::SystemExcludeSelf,
+                        AudioMode::SystemExcludeSelf => AudioMode::ProcessTree(pid),
+                    };
+                    a.set_mode(next);
+                    self.audio_mode = Some(next);
+                    let lbl = match next {
+                        AudioMode::ProcessTree(_) => "App audio",
+                        AudioMode::SystemExcludeSelf => "System audio",
+                    };
+                    ui::update(|v| v.audio_label = lbl.into());
+                }
+                None
+            }
             Ev::Ipc(Some(ToChild::Kick { peer_id })) | Ev::Ui(UiCmd::Kick(peer_id)) => {
                 let peer = peer_id;
                 // `kicked` goes over the control DataChannel first; the signaling
@@ -492,6 +545,18 @@ impl Engine {
                 None
             }
             Ev::Pipe(e) => self.on_pipeline(e),
+            Ev::Audio(AudioEvent::Packet { data, pts_48k }) => {
+                self.rtc_cmd(HostCmd::Audio { data: data.into(), pts_48k });
+                None
+            }
+            Ev::Audio(AudioEvent::Started { mode, fallback }) => {
+                eprintln!("session: audio started {mode:?} (fallback={fallback})");
+                None
+            }
+            Ev::Audio(AudioEvent::Error(e)) => {
+                eprintln!("session: audio warning: {e}");
+                None
+            }
             Ev::Rtc(e) => self.on_rtc(e),
         }
     }

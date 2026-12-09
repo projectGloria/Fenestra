@@ -6,5 +6,6 @@ license.workspace = true
 
 [dependencies]
 core-capture.workspace = true
+opus1.workspace = true
 windows.workspace = true
 windows-core.workspace = true

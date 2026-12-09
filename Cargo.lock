@@ -109,6 +109,7 @@ name = "core-media"
 version = "0.1.0"
 dependencies = [
  "core-capture",
+ "opus1",
  "windows 0.61.3",
  "windows-core 0.61.2",
 ]
@@ -334,11 +335,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
+name = "opus1"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8371789de09e00d6805166461224f024848c1fd155c6df28da8c19eebcc3650d"
+
+[[package]]
 name = "phase2-verify"
 version = "0.1.0"
 dependencies = [
  "core-capture",
  "core-media",
+ "opus1",
  "windows 0.61.3",
  "windows-core 0.61.2",
 ]
